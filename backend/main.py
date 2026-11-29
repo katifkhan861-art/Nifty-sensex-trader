@@ -1,3 +1,4 @@
+
 import os
 import requests
 from pathlib import Path
@@ -34,6 +35,10 @@ TIMEFRAME_LABELS = {
 
 QUOTE_MAX_AGE_SECONDS = 180
 
+# Alert memory: resets when server restarts.
+MOOD_HISTORY = {}
+ALERT_STATE = {}
+
 app = FastAPI(title=APP_TITLE)
 
 app.add_middleware(
@@ -42,7 +47,6 @@ app.add_middleware(
     allow_methods=["GET"],
     allow_headers=["*"],
 )
-
 
 FRONTEND_FILE = (
     Path(__file__).resolve().parent.parent / "index.html"
@@ -74,15 +78,13 @@ def safe_number(value):
 
 
 def parse_datetime(value):
-    """
-    ISO timestamp aur Unix timestamp dono support karta hai.
-    """
 
     if value is None:
         return None
 
     try:
         if isinstance(value, (int, float)):
+
             timestamp = float(value)
 
             if timestamp > 100000000000:
@@ -115,12 +117,6 @@ def parse_datetime(value):
 
 
 def extract_quote_timestamp(data):
-    """
-    Angel One quote response mein timestamp ke common
-    field names check karta hai.
-
-    Timestamp field na mile to None return karta hai.
-    """
 
     if not isinstance(data, dict):
         return None
@@ -138,9 +134,8 @@ def extract_quote_timestamp(data):
     ]
 
     for field in possible_fields:
-        value = data.get(field)
 
-        parsed = parse_datetime(value)
+        parsed = parse_datetime(data.get(field))
 
         if parsed is not None:
             return parsed
@@ -149,6 +144,7 @@ def extract_quote_timestamp(data):
 
 
 def get_quote_freshness(data, current_time=None):
+
     current_time = current_time or now_ist()
 
     quote_time = extract_quote_timestamp(data)
@@ -182,17 +178,17 @@ def get_quote_freshness(data, current_time=None):
 
 
 def market_is_open(current_time=None):
-    current_time = current_time or now_ist()
 
-    current_clock = current_time.time()
+    current_time = current_time or now_ist()
 
     return (
         current_time.weekday() < 5
-        and time(9, 15) <= current_clock <= time(15, 30)
+        and time(9, 15) <= current_time.time() <= time(15, 30)
     )
 
 
 def normalize_symbol(symbol):
+
     symbol = str(symbol).upper().strip()
 
     if symbol not in SUPPORTED_SYMBOLS:
@@ -205,6 +201,7 @@ def normalize_symbol(symbol):
 
 
 def validate_timeframe(timeframe):
+
     if timeframe not in TIMEFRAME_LABELS:
         raise HTTPException(
             status_code=400,
@@ -220,6 +217,7 @@ def validate_timeframe(timeframe):
 
 @app.get("/", include_in_schema=False)
 def home():
+
     if FRONTEND_FILE.exists():
         return FileResponse(FRONTEND_FILE)
 
@@ -231,6 +229,7 @@ def home():
 
 @app.get("/health")
 def health():
+
     return {
         "status": "ok",
         "service": APP_TITLE,
@@ -262,7 +261,6 @@ def status():
 
         try:
             result = get_market_quote(symbol) or {}
-
             data = result.get("data") or {}
 
             price = safe_number(data.get("ltp"))
@@ -325,35 +323,22 @@ def status():
 
     return {
         "mode": broker.get("mode", "DEMO"),
-
         "message": broker.get(
             "message",
             "Connection check completed",
         ),
-
         "nifty": markets["NIFTY"]["status"],
         "sensex": markets["SENSEX"]["status"],
-
         "markets": markets,
-
         "broker_connected": broker_connected,
-
         "market_session_open": session_open,
-
         "quote_data_available": quote_data_available,
-
         "quote_freshness_verified": all_quotes_fresh,
-
         "live_data": live_data,
-
         "live_data_status": (
-            "LIVE"
-            if live_data
-            else "NOT_VERIFIED"
+            "LIVE" if live_data else "NOT_VERIFIED"
         ),
-
         "updated_at": current_time.isoformat(),
-
         "note": (
             "Live data requires broker connection, market session "
             "and fresh exchange timestamps. If the broker response "
@@ -372,14 +357,12 @@ def status():
 def market_overview():
 
     current_time = now_ist()
-
     markets = {}
 
     for symbol in SUPPORTED_SYMBOLS:
 
         try:
             result = get_market_quote(symbol) or {}
-
             data = result.get("data") or {}
 
             price = safe_number(data.get("ltp"))
@@ -392,13 +375,11 @@ def market_overview():
 
             markets[symbol] = {
                 "price": price if connected else None,
-
                 "mode": (
                     "BROKER_CONNECTED"
                     if connected
                     else "DATA_UNAVAILABLE"
                 ),
-
                 "quote_freshness": get_quote_freshness(
                     data,
                     current_time,
@@ -454,11 +435,8 @@ def get_closed_candles(candles, timeframe):
             )
 
             if timeframe == "1d":
-
                 candle_end = market_close
-
             else:
-
                 candle_end = min(
                     candle_time + durations[timeframe],
                     market_close,
@@ -573,7 +551,6 @@ def analyze_timeframe(symbol, timeframe):
         and ema20 > ema50
         and macd > macd_signal
     ):
-
         direction = "BULLISH"
 
     elif (
@@ -581,20 +558,15 @@ def analyze_timeframe(symbol, timeframe):
         and ema20 < ema50
         and macd < macd_signal
     ):
-
         direction = "BEARISH"
 
     else:
-
         direction = "NEUTRAL"
 
     return {
         "timeframe": timeframe,
-
         "direction": direction,
-
         "price": price,
-
         "indicators": {
             "ema_20": ema20,
             "ema_50": ema50,
@@ -604,9 +576,7 @@ def analyze_timeframe(symbol, timeframe):
             "atr": atr,
             "adx": adx,
         },
-
         "signal": signal,
-
         "candle_confirmation": "CLOSED_CANDLES_ONLY",
     }
 
@@ -618,7 +588,6 @@ def analyze_timeframe(symbol, timeframe):
 def build_participant_summary(participant_data):
 
     if not isinstance(participant_data, dict):
-
         return {
             "status": "UNAVAILABLE",
             "note": "Participant data unavailable.",
@@ -632,7 +601,6 @@ def build_participant_summary(participant_data):
     rows = participant_data.get("data", []) or []
 
     if status_value != "CONNECTED" or not rows:
-
         return {
             "status": status_value,
             "date": participant_data.get("date"),
@@ -655,19 +623,15 @@ def build_participant_summary(participant_data):
             "net_index_futures": safe_number(
                 row.get("net_index_futures")
             ),
-
             "net_stock_futures": safe_number(
                 row.get("net_stock_futures")
             ),
-
             "net_index_options": safe_number(
                 row.get("net_index_options")
             ),
-
             "total_long_contracts": safe_number(
                 row.get("total_long_contracts")
             ),
-
             "total_short_contracts": safe_number(
                 row.get("total_short_contracts")
             ),
@@ -694,28 +658,19 @@ def build_participant_summary(participant_data):
 
     return {
         "status": "CONNECTED",
-
         "date": participant_data.get("date"),
-
         "unit": participant_data.get(
             "unit",
             "contracts",
         ),
-
         "participants": participants,
-
         "interpretation": {
             "fii_index_futures": get_position(fii_net),
-
             "dii_index_futures": get_position(dii_net),
-
             "fii_net_index_futures": fii_net,
-
             "dii_net_index_futures": dii_net,
-
             "options_direction": "NOT_DETERMINED",
         },
-
         "note": (
             "Participant-wise figures are daily aggregate "
             "derivative positions. Index futures may include "
@@ -739,7 +694,6 @@ def get_institutional_summary(symbol):
             raise RuntimeError("Invalid institutional data response")
 
         fii_data = data.get("fii_dii", {}) or {}
-
         rows = fii_data.get("data", []) or []
 
         fii_net = None
@@ -760,39 +714,26 @@ def get_institutional_summary(symbol):
                 continue
 
             if "FII" in category or "FPI" in category:
-
                 fii_net = net
-
-                report_date = (
-                    row.get("date") or report_date
-                )
+                report_date = row.get("date") or report_date
 
             elif "DII" in category:
-
                 dii_net = net
-
-                report_date = (
-                    row.get("date") or report_date
-                )
+                report_date = row.get("date") or report_date
 
         if fii_net is None or dii_net is None:
-
             fii_dii_bias = "UNKNOWN"
 
         elif fii_net > 0 and dii_net > 0:
-
             fii_dii_bias = "BOTH_BUYING"
 
         elif fii_net < 0 and dii_net < 0:
-
             fii_dii_bias = "BOTH_SELLING"
 
         else:
-
             fii_dii_bias = "MIXED"
 
         angel = data.get("angel_one", {}) or {}
-
         pcr_data = angel.get("pcr", {}) or {}
 
         selected_pcr = None
@@ -810,14 +751,11 @@ def get_institutional_summary(symbol):
                     parsed_value = safe_number(value)
 
                     if parsed_value is not None:
-
                         selected_pcr = parsed_value
                         selected_pcr_symbol = pcr_symbol
-
                         break
 
         oi_data = angel.get("oi_buildup", {}) or {}
-
         oi_summary = {}
 
         categories = [
@@ -865,16 +803,11 @@ def get_institutional_summary(symbol):
                     if fii_net is not None and dii_net is not None
                     else "UNAVAILABLE"
                 ),
-
                 "date": report_date,
-
                 "fii_net_cr": fii_net,
-
                 "dii_net_cr": dii_net,
-
                 "bias": fii_dii_bias,
             },
-
             "pcr": {
                 "status": (
                     "CONNECTED"
@@ -883,29 +816,22 @@ def get_institutional_summary(symbol):
                     if symbol == "SENSEX"
                     else "UNAVAILABLE"
                 ),
-
                 "symbol": selected_pcr_symbol,
-
                 "value": selected_pcr,
             },
-
             "oi_buildup": {
                 "status": (
                     "CONNECTED"
                     if oi_available
                     else "UNAVAILABLE"
                 ),
-
                 "categories": oi_summary,
-
                 "note": (
                     "These are stock futures buildup lists, "
                     "not direct NIFTY or SENSEX index OI."
                 ),
             },
-
             "participant_positions": participant_data,
-
             "participant_summary": participant_summary,
         }
 
@@ -928,7 +854,6 @@ def market_analysis(
 ):
 
     symbol = normalize_symbol(symbol)
-
     timeframe = validate_timeframe(timeframe)
 
     try:
@@ -940,13 +865,9 @@ def market_analysis(
 
         return {
             "symbol": symbol,
-
             "timeframe": timeframe,
-
             "timeframe_label": TIMEFRAME_LABELS[timeframe],
-
             **result,
-
             "updated_at": now_ist().isoformat(),
         }
 
@@ -968,14 +889,8 @@ def validate_trade_levels(signal_name, signal_data):
         return None
 
     entry = safe_number(signal_data.get("entry"))
-
-    stop_loss = safe_number(
-        signal_data.get("stop_loss")
-    )
-
-    target = safe_number(
-        signal_data.get("target")
-    )
+    stop_loss = safe_number(signal_data.get("stop_loss"))
+    target = safe_number(signal_data.get("target"))
 
     if entry is None or stop_loss is None or target is None:
         return None
@@ -994,7 +909,6 @@ def validate_trade_levels(signal_name, signal_data):
             return None
 
     else:
-
         return None
 
     return {
@@ -1016,51 +930,19 @@ def combined_market_analysis(symbol: str = "NIFTY"):
 
     try:
 
-        # Three timeframe analysis
+        daily = analyze_timeframe(symbol, "1d")
+        hourly = analyze_timeframe(symbol, "1h")
+        fifteen = analyze_timeframe(symbol, "15m")
 
-        daily = analyze_timeframe(
-            symbol,
-            "1d",
-        )
-
-        hourly = analyze_timeframe(
-            symbol,
-            "1h",
-        )
-
-        fifteen = analyze_timeframe(
-            symbol,
-            "15m",
-        )
-
-        # Institutional supporting data
-
-        institutional = get_institutional_summary(
-            symbol
-        )
+        institutional = get_institutional_summary(symbol)
 
         daily_direction = daily["direction"]
-
         hourly_direction = hourly["direction"]
-
         fifteen_direction = fifteen["direction"]
 
-        daily_signal = daily["signal"].get(
-            "signal",
-            "WAIT",
-        )
-
-        hourly_signal = hourly["signal"].get(
-            "signal",
-            "WAIT",
-        )
-
-        fifteen_signal = fifteen["signal"].get(
-            "signal",
-            "WAIT",
-        )
-
-        # Default is always WAIT
+        daily_signal = daily["signal"].get("signal", "WAIT")
+        hourly_signal = hourly["signal"].get("signal", "WAIT")
+        fifteen_signal = fifteen["signal"].get("signal", "WAIT")
 
         final_signal = "WAIT"
 
@@ -1069,13 +951,10 @@ def combined_market_analysis(symbol: str = "NIFTY"):
             "abhi ek direction mein nahi hain."
         )
 
-        # CALL confirmation
-
         if (
             daily_direction == "BULLISH"
             and hourly_direction == "BULLISH"
             and fifteen_direction == "BULLISH"
-
             and daily_signal == "CALL BIAS"
             and hourly_signal == "CALL BIAS"
             and fifteen_signal == "CALL BIAS"
@@ -1088,13 +967,10 @@ def combined_market_analysis(symbol: str = "NIFTY"):
                 "CALL direction confirm kar rahe hain."
             )
 
-        # PUT confirmation
-
         elif (
             daily_direction == "BEARISH"
             and hourly_direction == "BEARISH"
             and fifteen_direction == "BEARISH"
-
             and daily_signal == "PUT BIAS"
             and hourly_signal == "PUT BIAS"
             and fifteen_signal == "PUT BIAS"
@@ -1107,8 +983,6 @@ def combined_market_analysis(symbol: str = "NIFTY"):
                 "PUT direction confirm kar rahe hain."
             )
 
-        # Validate entry and risk levels
-
         levels = None
 
         if final_signal in ["CALL BIAS", "PUT BIAS"]:
@@ -1119,9 +993,7 @@ def combined_market_analysis(symbol: str = "NIFTY"):
             )
 
             if levels is None:
-
                 final_signal = "WAIT"
-
                 reason = (
                     "Trade levels invalid or incomplete. "
                     "Fresh confirmation ka intezar karein."
@@ -1139,11 +1011,8 @@ def combined_market_analysis(symbol: str = "NIFTY"):
         if final_signal in ["CALL BIAS", "PUT BIAS"]:
 
             entry = levels["entry"]
-
             stop_loss = levels["stop_loss"]
-
             target = levels["target"]
-
             risk_reward = levels["risk_reward"]
 
             if final_signal == "CALL BIAS":
@@ -1164,18 +1033,13 @@ def combined_market_analysis(symbol: str = "NIFTY"):
                     "ho to position dobara evaluate karein."
                 )
 
-        # Final direction
-
         if final_signal == "CALL BIAS":
-
             final_direction = "BULLISH"
 
         elif final_signal == "PUT BIAS":
-
             final_direction = "BEARISH"
 
         else:
-
             final_direction = "NEUTRAL"
 
         confirmation = {
@@ -1183,12 +1047,10 @@ def combined_market_analysis(symbol: str = "NIFTY"):
                 "direction": daily_direction,
                 "signal": daily_signal,
             },
-
             "one_hour": {
                 "direction": hourly_direction,
                 "signal": hourly_signal,
             },
-
             "fifteen_minute": {
                 "direction": fifteen_direction,
                 "signal": fifteen_signal,
@@ -1197,70 +1059,46 @@ def combined_market_analysis(symbol: str = "NIFTY"):
 
         return {
             "symbol": symbol,
-
             "signal": final_signal,
-
             "direction": final_direction,
-
             "entry": entry,
-
             "stop_loss": stop_loss,
-
             "target": target,
-
             "risk_reward": risk_reward,
-
             "exit_condition": exit_condition,
-
             "reason": reason,
-
             "confirmation": confirmation,
-
             "institutional": institutional,
-
             "signal_method": {
                 "daily": "Overall market direction",
-
                 "one_hour": "Trend confirmation",
-
                 "fifteen_minute": (
                     "Entry and risk levels using closed candles"
                 ),
-
                 "ema": "Trend confirmation",
-
                 "rsi": "Momentum confirmation",
-
                 "macd": "Momentum direction confirmation",
-
                 "adx": "Trend strength confirmation",
-
                 "atr": "Volatility-based risk levels",
-
                 "fii_dii": "Daily supporting context",
-
                 "pcr": (
                     "Supporting options context, "
                     "not standalone trigger"
                 ),
-
                 "oi_buildup": (
                     "Stock futures breadth context, "
                     "not direct index trigger"
                 ),
-
                 "participant_positions": (
                     "Daily aggregate derivative positioning. "
                     "Supporting context only."
                 ),
             },
-
             "timeframes": {
                 "daily": daily,
                 "one_hour": hourly,
                 "fifteen_minute": fifteen,
             },
-
             "risk_note": (
                 "Entry, target and stop-loss are index levels, "
                 "not option premium. These are analytical levels, "
@@ -1272,7 +1110,6 @@ def combined_market_analysis(symbol: str = "NIFTY"):
                 "monitoring. This API does not place or manage "
                 "broker orders."
             ),
-
             "updated_at": now_ist().isoformat(),
         }
 
@@ -1286,17 +1123,265 @@ def combined_market_analysis(symbol: str = "NIFTY"):
             ),
         )
 
+
+# =========================================================
+# MARKET MOOD CHANGE + EXIT ALERT API
+# =========================================================
+
+@app.get("/api/market/alerts")
+def market_alerts(
+    symbol: str = "NIFTY",
+    position: str = "NONE",
+    entry: float = None,
+    stop_loss: float = None,
+    target: float = None,
+):
+
+    symbol = normalize_symbol(symbol)
+    position = str(position).upper().strip()
+
+    if position not in ["NONE", "CALL", "PUT"]:
+        raise HTTPException(
+            status_code=400,
+            detail="Position must be NONE, CALL or PUT.",
+        )
+
+    alerts = []
+
+    try:
+
+        # Get current market mood
+
+        market = combined_market_analysis(symbol)
+
+        mood = {
+            "signal": market.get("signal"),
+            "direction": market.get("direction"),
+            "daily": market.get("confirmation", {}).get(
+                "daily", {}
+            ),
+            "one_hour": market.get("confirmation", {}).get(
+                "one_hour", {}
+            ),
+            "fifteen_minute": market.get("confirmation", {}).get(
+                "fifteen_minute", {}
+            ),
+        }
+
+        previous = MOOD_HISTORY.get(symbol)
+
+        if previous is None:
+
+            mood_status = "INITIALIZED"
+
+        else:
+
+            changed_fields = []
+
+            for key in ["signal", "direction"]:
+                if previous.get(key) != mood.get(key):
+                    changed_fields.append(key)
+
+            for timeframe in [
+                "daily",
+                "one_hour",
+                "fifteen_minute",
+            ]:
+
+                if previous.get(timeframe) != mood.get(timeframe):
+                    changed_fields.append(timeframe)
+
+            if changed_fields:
+
+                mood_status = "CHANGED"
+
+                alerts.append({
+                    "type": "MARKET_MOOD_CHANGE",
+                    "severity": "INFO",
+                    "message": (
+                        f"{symbol} market mood changed. "
+                        f"Changed: {', '.join(changed_fields)}"
+                    ),
+                    "old_mood": previous,
+                    "new_mood": mood,
+                    "changed_fields": changed_fields,
+                })
+
+            else:
+                mood_status = "UNCHANGED"
+
+        MOOD_HISTORY[symbol] = mood
+
+        # Exit alert for user's open position
+
+        exit_status = "NOT_MONITORED"
+        current_price = None
+        freshness = None
+
+        if position in ["CALL", "PUT"]:
+
+            if (
+                entry is None
+                or stop_loss is None
+                or target is None
+                or entry <= 0
+                or stop_loss <= 0
+                or target <= 0
+            ):
+
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        "CALL/PUT position ke liye entry, "
+                        "stop_loss aur target dena zaroori hai."
+                    ),
+                )
+
+            if position == "CALL" and not (
+                stop_loss < entry < target
+            ):
+
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        "CALL ke liye Stop Loss < Entry < Target hona chahiye."
+                    ),
+                )
+
+            if position == "PUT" and not (
+                target < entry < stop_loss
+            ):
+
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        "PUT ke liye Target < Entry < Stop Loss hona chahiye."
+                    ),
+                )
+
+            quote = get_market_quote(symbol) or {}
+            quote_data = quote.get("data") or {}
+
+            current_price = safe_number(
+                quote_data.get("ltp")
+            )
+
+            freshness = get_quote_freshness(
+                quote_data
+            )
+
+            if (
+                not quote.get("connected", False)
+                or current_price is None
+                or current_price <= 0
+            ):
+
+                exit_status = "PRICE_UNAVAILABLE"
+
+            elif not freshness["fresh"]:
+
+                exit_status = "PRICE_NOT_VERIFIED"
+
+            else:
+
+                exit_reason = None
+
+                if position == "CALL":
+
+                    if current_price <= stop_loss:
+                        exit_reason = "STOP_LOSS_HIT"
+
+                    elif current_price >= target:
+                        exit_reason = "TARGET_HIT"
+
+                elif position == "PUT":
+
+                    if current_price >= stop_loss:
+                        exit_reason = "STOP_LOSS_HIT"
+
+                    elif current_price <= target:
+                        exit_reason = "TARGET_HIT"
+
+                if exit_reason:
+
+                    exit_status = exit_reason
+
+                    alert_key = (
+                        symbol,
+                        position,
+                        float(entry),
+                        float(stop_loss),
+                        float(target),
+                    )
+
+                    if ALERT_STATE.get(alert_key) != exit_reason:
+
+                        ALERT_STATE[alert_key] = exit_reason
+
+                        alerts.append({
+                            "type": "EXIT_ALERT",
+                            "severity": "WARNING",
+                            "status": exit_reason,
+                            "symbol": symbol,
+                            "position": position,
+                            "current_price": current_price,
+                            "entry": entry,
+                            "stop_loss": stop_loss,
+                            "target": target,
+                            "message": (
+                                f"{symbol} {position}: {exit_reason}. "
+                                "Apni position turant check karein."
+                            ),
+                        })
+
+                else:
+
+                    exit_status = "POSITION_ACTIVE"
+
+        return {
+            "symbol": symbol,
+            "status": "SUCCESS",
+            "mood_status": mood_status,
+            "current_mood": mood,
+            "position": position,
+            "current_price": current_price,
+            "quote_freshness": freshness,
+            "exit_status": exit_status,
+            "alerts": alerts,
+            "alert_count": len(alerts),
+            "updated_at": now_ist().isoformat(),
+            "note": (
+                "Alerts tabhi update honge jab is API ko call kiya jayega. "
+                "Mood history server restart par reset ho sakti hai. "
+                "Exit alerts ke liye fresh recognized quote timestamp "
+                "zaroori hai. Ye alerts informational hain; "
+                "broker orders automatically place nahi hote."
+            ),
+        }
+
+    except HTTPException:
+        raise
+
+    except Exception as error:
+
+        raise HTTPException(
+            status_code=502,
+            detail=f"Market alert check failed: {str(error)}",
+        )
+
+
 # =========================================================
 # INSTITUTIONAL API
 # =========================================================
 
 @app.get("/api/market/institutional")
-def institutional_data():
+def institutional_api():
 
     try:
         return get_institutional_data()
 
     except Exception as error:
+
         raise HTTPException(
             status_code=502,
             detail=(
@@ -1314,7 +1399,7 @@ GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 
 GEMINI_MODEL = os.getenv(
     "GEMINI_MODEL",
-    "gemini-3.8-flash"
+    "gemini-3.5-flash-lite"
 )
 
 
@@ -1324,13 +1409,14 @@ def ai_market_analysis(symbol: str = "NIFTY"):
     symbol = normalize_symbol(symbol)
 
     if not GEMINI_API_KEY:
+
         raise HTTPException(
             status_code=503,
             detail="GEMINI_API_KEY is not configured in Render."
         )
 
     try:
-        # Existing market analysis
+
         market_data = combined_market_analysis(symbol)
 
         prompt = f"""
@@ -1364,7 +1450,7 @@ Write the answer in Hindi.
             url,
             headers={
                 "x-goog-api-key": GEMINI_API_KEY,
-                "Content-Type": "application/json"
+                "Content-Type": "application/json",
             },
             json={
                 "contents": [
@@ -1376,30 +1462,31 @@ Write the answer in Hindi.
                 ],
                 "generationConfig": {
                     "temperature": 0.2,
-                    "maxOutputTokens": 1000
-                }
+                    "maxOutputTokens": 1000,
+                },
             },
-            timeout=(10, 90)
+            timeout=(10, 90),
         )
 
         if response.status_code != 200:
+
             raise HTTPException(
                 status_code=502,
                 detail={
                     "message": "Gemini API request failed",
                     "status": response.status_code,
-                    "error": response.text[:1000]
-                }
+                    "error": response.text[:1000],
+                },
             )
 
         result = response.json()
-
         candidates = result.get("candidates", [])
 
         if not candidates:
+
             raise HTTPException(
                 status_code=502,
-                detail="Gemini returned no analysis."
+                detail="Gemini returned no analysis.",
             )
 
         parts = (
@@ -1415,9 +1502,10 @@ Write the answer in Hindi.
         ).strip()
 
         if not ai_text:
+
             raise HTTPException(
                 status_code=502,
-                detail="Gemini returned empty analysis."
+                detail="Gemini returned empty analysis.",
             )
 
         return {
@@ -1428,21 +1516,22 @@ Write the answer in Hindi.
             "market_analysis": market_data,
             "ai_analysis_hindi": ai_text,
             "ai_model": GEMINI_MODEL,
-            "updated_at": now_ist().isoformat()
+            "updated_at": now_ist().isoformat(),
         }
 
     except HTTPException:
         raise
 
     except requests.RequestException as error:
+
         raise HTTPException(
             status_code=502,
-            detail=f"Gemini connection error: {str(error)}"
+            detail=f"Gemini connection error: {str(error)}",
         )
 
     except Exception as error:
+
         raise HTTPException(
             status_code=502,
-            detail=f"AI analysis failed: {str(error)}"
-                )
-            
+            detail=f"AI analysis failed: {str(error)}",
+        )
