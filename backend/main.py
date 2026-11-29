@@ -1286,7 +1286,6 @@ def combined_market_analysis(symbol: str = "NIFTY"):
             ),
         )
 
-
 # =========================================================
 # INSTITUTIONAL API
 # =========================================================
@@ -1295,16 +1294,18 @@ def combined_market_analysis(symbol: str = "NIFTY"):
 def institutional_data():
 
     try:
-
         return get_institutional_data()
 
     except Exception as error:
-
         raise HTTPException(
             status_code=502,
             detail=(
                 "Institutional data unavailable: "
                 + str(error)
+            ),
+        )
+
+
 # =========================================================
 # GEMINI AI MARKET ANALYSIS
 # =========================================================
@@ -1346,6 +1347,7 @@ IMPORTANT RULES:
 6. Mention that index levels are not option premiums.
 7. Never guarantee profit.
 8. Keep the answer short and practical.
+9. Explain that overnight positions carry gap risk.
 
 Market data:
 {market_data}
@@ -1442,7 +1444,5 @@ Write the answer in Hindi.
         raise HTTPException(
             status_code=502,
             detail=f"AI analysis failed: {str(error)}"
-        )
-
-            ),
-        )
+                )
+            
