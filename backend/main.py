@@ -1,4 +1,5 @@
-
+import os
+import requests
 from pathlib import Path
 from datetime import datetime, time, timedelta
 from zoneinfo import ZoneInfo
@@ -1304,5 +1305,144 @@ def institutional_data():
             detail=(
                 "Institutional data unavailable: "
                 + str(error)
+# =========================================================
+# GEMINI AI MARKET ANALYSIS
+# =========================================================
+
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
+
+GEMINI_MODEL = os.getenv(
+    "GEMINI_MODEL",
+    "gemini-3.8-flash"
+)
+
+
+@app.get("/api/market/ai-analysis")
+def ai_market_analysis(symbol: str = "NIFTY"):
+
+    symbol = normalize_symbol(symbol)
+
+    if not GEMINI_API_KEY:
+        raise HTTPException(
+            status_code=503,
+            detail="GEMINI_API_KEY is not configured in Render."
+        )
+
+    try:
+        # Existing market analysis
+        market_data = combined_market_analysis(symbol)
+
+        prompt = f"""
+You are a professional Indian stock market analysis assistant.
+
+Explain the following NIFTY/SENSEX analysis in simple Hindi.
+
+IMPORTANT RULES:
+1. Do not change the original signal.
+2. Do not invent entry, target or stop loss.
+3. If signal is WAIT, clearly say WAIT.
+4. Explain Daily, 1 Hour and 15 Minute trends.
+5. Explain market risk and uncertainty.
+6. Mention that index levels are not option premiums.
+7. Never guarantee profit.
+8. Keep the answer short and practical.
+
+Market data:
+{market_data}
+
+Write the answer in Hindi.
+"""
+
+        url = (
+            "https://generativelanguage.googleapis.com/"
+            f"v1beta/models/{GEMINI_MODEL}:generateContent"
+        )
+
+        response = requests.post(
+            url,
+            headers={
+                "x-goog-api-key": GEMINI_API_KEY,
+                "Content-Type": "application/json"
+            },
+            json={
+                "contents": [
+                    {
+                        "parts": [
+                            {"text": prompt}
+                        ]
+                    }
+                ],
+                "generationConfig": {
+                    "temperature": 0.2,
+                    "maxOutputTokens": 1000
+                }
+            },
+            timeout=45
+        )
+
+        if response.status_code != 200:
+            raise HTTPException(
+                status_code=502,
+                detail={
+                    "message": "Gemini API request failed",
+                    "status": response.status_code,
+                    "error": response.text[:1000]
+                }
+            )
+
+        result = response.json()
+
+        candidates = result.get("candidates", [])
+
+        if not candidates:
+            raise HTTPException(
+                status_code=502,
+                detail="Gemini returned no analysis."
+            )
+
+        parts = (
+            candidates[0]
+            .get("content", {})
+            .get("parts", [])
+        )
+
+        ai_text = "\n".join(
+            part.get("text", "")
+            for part in parts
+            if part.get("text")
+        ).strip()
+
+        if not ai_text:
+            raise HTTPException(
+                status_code=502,
+                detail="Gemini returned empty analysis."
+            )
+
+        return {
+            "symbol": symbol,
+            "status": "AI_ANALYSIS_SUCCESS",
+            "original_signal": market_data["signal"],
+            "original_direction": market_data["direction"],
+            "market_analysis": market_data,
+            "ai_analysis_hindi": ai_text,
+            "ai_model": GEMINI_MODEL,
+            "updated_at": now_ist().isoformat()
+        }
+
+    except HTTPException:
+        raise
+
+    except requests.RequestException as error:
+        raise HTTPException(
+            status_code=502,
+            detail=f"Gemini connection error: {str(error)}"
+        )
+
+    except Exception as error:
+        raise HTTPException(
+            status_code=502,
+            detail=f"AI analysis failed: {str(error)}"
+        )
+
             ),
         )
