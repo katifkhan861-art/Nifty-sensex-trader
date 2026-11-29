@@ -1,15 +1,581 @@
-<!doctype html><html lang="hi"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>NIFTY × SENSEX Trading Desk</title><style>
-*{box-sizing:border-box}body{margin:0;background:#0b1220;color:#e5edf8;font:15px Arial,sans-serif;padding:16px;max-width:980px;margin:auto}header,.row{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}h1{font-size:24px}h1 span{color:#38bdf8}.muted,small{color:#9aabc1}.pill{font-size:12px;padding:6px 10px;border-radius:20px;background:#263750}.notice,.card{background:#172235;border:1px solid #29384e;border-radius:14px;padding:16px;margin:14px 0}.notice{color:#fcd98a;background:#332b17}.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}.price{font-size:28px;font-weight:bold;margin:12px 0}.tabs{display:flex;gap:8px;flex-wrap:wrap}button{background:#263750;color:white;border:0;padding:11px 14px;border-radius:9px;cursor:pointer}button.active{background:#0284c7}.metrics{display:grid;grid-template-columns:repeat(2,1fr);gap:15px}.value{font-weight:bold;font-size:19px;margin-top:6px;overflow-wrap:anywhere}.good{color:#4ade80}.bad{color:#f87171}.warn{color:#fbbf24}footer{text-align:center;color:#8ea0b8;font-size:12px;margin:28px 0}@media(max-width:520px){body{padding:10px}.grid{grid-template-columns:1fr}.price{font-size:24px}}
-</style></head><body><header><h1>NIFTY <span>×</span> SENSEX</h1><div id="status" class="pill">जाँच हो रही है…</div></header>
-<div class="notice" id="notice">Live डेटा के लिए Angel One API credentials Render में जोड़ना जरूरी है। बिना credentials नकली भाव या signal नहीं दिखाया जाएगा।</div>
-<div class="grid"><section class="card"><small>NIFTY 50</small><div class="price" id="nifty">—</div><div class="muted" id="niftyMode">डेटा उपलब्ध नहीं</div></section><section class="card"><small>SENSEX</small><div class="price" id="sensex">—</div><div class="muted" id="sensexMode">डेटा उपलब्ध नहीं</div></section></div>
-<section class="card"><div class="row"><h2>Market Analysis</h2><div class="tabs"><button class="active" data-tf="15m">15 MIN</button><button data-tf="1h">1 HOUR</button><button data-tf="1d">DAILY</button></div></div><div class="tabs"><button class="active" data-symbol="NIFTY">NIFTY</button><button data-symbol="SENSEX">SENSEX</button></div><p id="analysisStatus" class="muted">API status जाँचा जा रहा है।</p>
-<div class="metrics"><div>Current Price<div class="value" id="price">—</div></div><div>Trend / Signal<div class="value" id="signal">—</div></div><div>EMA 20<div class="value" id="ema20">—</div></div><div>EMA 50<div class="value" id="ema50">—</div></div><div>RSI<div class="value" id="rsi">—</div></div><div>Updated<div class="value" id="updated">—</div></div><div>Entry reference<div class="value" id="entry">—</div></div><div>Stop Loss reference<div class="value" id="sl">—</div></div><div>Target reference<div class="value" id="target">—</div></div></div><p id="reason" class="muted"></p><button id="refresh">Refresh Analysis</button></section>
-<section class="card"><h3>ज़रूरी जानकारी</h3><p class="muted">यह तकनीकी विश्लेषण है, guaranteed trading call नहीं। Entry/SL/Target index के स्तर हैं, option premium के नहीं। Option Chain, FII/DII और Greeks इस build में उपलब्ध नहीं हैं। पहले paper trading करें।</p></section><footer>Paper Trading First • यह ऐप कोई order place नहीं करता।</footer>
+
+<!doctype html>
+<html lang="hi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>NIFTY × SENSEX Trading Desk</title>
+
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#0b1220;color:#e5edf8;font:15px Arial,sans-serif;padding:16px;max-width:980px;margin:auto}
+header,.row{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}
+h1{font-size:24px}
+h1 span{color:#38bdf8}
+h2,h3{margin-top:8px}
+.muted,small{color:#9aabc1}
+.pill{font-size:12px;padding:6px 10px;border-radius:20px;background:#263750}
+.notice,.card{background:#172235;border:1px solid #29384e;border-radius:14px;padding:16px;margin:14px 0}
+.notice{color:#fcd98a;background:#332b17}
+.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+.price{font-size:28px;font-weight:bold;margin:12px 0}
+.tabs{display:flex;gap:8px;flex-wrap:wrap}
+button{background:#263750;color:white;border:0;padding:11px 14px;border-radius:9px;cursor:pointer}
+button.active{background:#0284c7}
+button:disabled{opacity:.5;cursor:wait}
+.metrics{display:grid;grid-template-columns:repeat(2,1fr);gap:15px}
+.value{font-weight:bold;font-size:19px;margin-top:6px;overflow-wrap:anywhere}
+.good{color:#4ade80}
+.bad{color:#f87171}
+.warn{color:#fbbf24}
+.ai-box{background:#101b2d;border:1px solid #344963;border-radius:10px;padding:14px;margin-top:12px}
+.ai-text{white-space:pre-wrap;line-height:1.7;overflow-wrap:anywhere}
+.confirmation{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin:12px 0}
+.confirm-item{background:#263750;padding:10px;border-radius:9px}
+.confirm-item strong{display:block;margin-top:7px}
+footer{text-align:center;color:#8ea0b8;font-size:12px;margin:28px 0}
+@media(max-width:520px){
+body{padding:10px}
+.grid{grid-template-columns:1fr}
+.price{font-size:24px}
+.confirmation{grid-template-columns:1fr}
+}
+</style>
+</head>
+
+<body>
+
+<header>
+<h1>NIFTY <span>×</span> SENSEX</h1>
+<div id="status" class="pill">जाँच हो रही है…</div>
+</header>
+
+<div class="notice" id="notice">
+Live डेटा के लिए Angel One API credentials Render में जोड़ना जरूरी है।
+</div>
+
+<div class="grid">
+
+<section class="card">
+<small>NIFTY 50</small>
+<div class="price" id="nifty">—</div>
+<div class="muted" id="niftyMode">डेटा उपलब्ध नहीं</div>
+</section>
+
+<section class="card">
+<small>SENSEX</small>
+<div class="price" id="sensex">—</div>
+<div class="muted" id="sensexMode">डेटा उपलब्ध नहीं</div>
+</section>
+
+</div>
+
+<section class="card">
+
+<div class="row">
+<h2>Market Analysis</h2>
+
+<div class="tabs">
+<button class="active" data-tf="15m">15 MIN</button>
+<button data-tf="1h">1 HOUR</button>
+<button data-tf="1d">DAILY</button>
+</div>
+</div>
+
+<div class="tabs">
+<button class="active" data-symbol="NIFTY">NIFTY</button>
+<button data-symbol="SENSEX">SENSEX</button>
+</div>
+
+<p id="analysisStatus" class="muted">
+API status जाँचा जा रहा है।
+</p>
+
+<div class="metrics">
+
+<div>Current Price
+<div class="value" id="price">—</div>
+</div>
+
+<div>Trend / Signal
+<div class="value" id="signal">—</div>
+</div>
+
+<div>EMA 20
+<div class="value" id="ema20">—</div>
+</div>
+
+<div>EMA 50
+<div class="value" id="ema50">—</div>
+</div>
+
+<div>RSI
+<div class="value" id="rsi">—</div>
+</div>
+
+<div>Updated
+<div class="value" id="updated">—</div>
+</div>
+
+<div>Entry reference
+<div class="value" id="entry">—</div>
+</div>
+
+<div>Stop Loss reference
+<div class="value" id="sl">—</div>
+</div>
+
+<div>Target reference
+<div class="value" id="target">—</div>
+</div>
+
+</div>
+
+<p id="reason" class="muted"></p>
+
+<button id="refresh">Refresh Analysis</button>
+
+</section>
+
+
+<!-- GEMINI AI SECTION -->
+
+<section class="card">
+
+<div class="row">
+<h2>Gemini AI हिंदी सलाह</h2>
+<div class="pill">AI Analysis</div>
+</div>
+
+<p class="muted" id="aiStatus">
+Gemini AI Analysis लोड होने का इंतजार करें।
+</p>
+
+<div class="ai-box">
+
+<small>Original Market Signal</small>
+
+<div class="value" id="aiSignal">—</div>
+
+<div class="muted" id="aiDirection">—</div>
+
+<div class="confirmation">
+
+<div class="confirm-item">
+<small>DAILY</small>
+<strong id="aiDaily">—</strong>
+</div>
+
+<div class="confirm-item">
+<small>1 HOUR</small>
+<strong id="aiHourly">—</strong>
+</div>
+
+<div class="confirm-item">
+<small>15 MINUTE</small>
+<strong id="aiFifteen">—</strong>
+</div>
+
+</div>
+
+<div class="divider"></div>
+
+<h3>AI की हिंदी व्याख्या</h3>
+
+<div class="ai-text" id="aiText">
+अभी AI Analysis उपलब्ध नहीं है।
+</div>
+
+<p class="muted" id="aiModel"></p>
+
+</div>
+
+<button id="refreshAI" style="margin-top:12px">
+Refresh AI Analysis
+</button>
+
+</section>
+
+
+<section class="card">
+
+<h3>ज़रूरी जानकारी</h3>
+
+<p class="muted">
+यह तकनीकी विश्लेषण है, guaranteed trading call नहीं।
+Entry/SL/Target index के स्तर हैं, option premium के नहीं।
+AI मूल Market Signal को नहीं बदलता।
+Option Chain, FII/DII और Greeks की उपलब्धता backend data पर निर्भर है।
+पहले paper trading करें।
+Overnight positions में gap risk रहता है।
+</p>
+
+</section>
+
+<footer>
+Paper Trading First • यह ऐप कोई order place नहीं करता।
+</footer>
+
+
 <script>
-const API="https://nifty-sensex-trader.onrender.com";let symbol="NIFTY",tf="15m";const $=id=>document.getElementById(id);function fmt(v){return v===null||v===undefined?"—":Number(v).toLocaleString("en-IN",{maximumFractionDigits:2})}
-async function loadStatus(){try{const r=await fetch(API+"/api/status");const d=await r.json();$("status").textContent=d.mode==="LIVE"?"● LIVE API":"● "+d.mode;$("status").className="pill "+(d.mode==="LIVE"?"good":"warn");$("notice").textContent=d.message}catch(e){$("status").textContent="API unavailable";$("notice").textContent="Backend से संपर्क नहीं हो पाया। Render service और API URL जाँचें।"}}
-async function loadOverview(){try{const r=await fetch(API+"/api/market/overview");const d=await r.json();for(const s of ["NIFTY","SENSEX"]){$(s.toLowerCase()).textContent=fmt(d.markets[s].price);$(s.toLowerCase()+"Mode").textContent=d.markets[s].mode}}catch(e){}}
-async function loadAnalysis(){$("analysisStatus").textContent="Live candle data लोड हो रहा है…";try{const r=await fetch(API+"/api/market/analysis?symbol="+symbol+"&timeframe="+tf);const d=await r.json();if(!r.ok)throw new Error(d.detail||"Data unavailable");$("price").textContent=fmt(d.price);$("signal").textContent=d.signal.signal;$("signal").className="value "+(d.signal.direction==="BULLISH"?"good":d.signal.direction==="BEARISH"?"bad":"warn");$("ema20").textContent=fmt(d.indicators.ema_20);$("ema50").textContent=fmt(d.indicators.ema_50);$("rsi").textContent=fmt(d.indicators.rsi);$("entry").textContent=fmt(d.signal.entry);$("sl").textContent=fmt(d.signal.stop_loss);$("target").textContent=fmt(d.signal.target);$("updated").textContent=new Date(d.updated_at).toLocaleString("en-IN");$("reason").textContent=(d.signal.reason||"")+(d.signal.note?" "+d.signal.note:"");$("analysisStatus").textContent=symbol+" • "+d.timeframe_label+" • LIVE"}catch(e){$("analysisStatus").textContent="डेटा उपलब्ध नहीं: "+e.message;$("price").textContent="—";$("signal").textContent="WAIT";for(const id of ["ema20","ema50","rsi","entry","sl","target"])$(id).textContent="—";$("reason").textContent="Credentials या broker response ठीक होने पर live analysis दिखेगा।"}}
-document.querySelectorAll("[data-tf]").forEach(b=>b.onclick=()=>{tf=b.dataset.tf;document.querySelectorAll("[data-tf]").forEach(x=>x.classList.toggle("active",x===b));loadAnalysis()});document.querySelectorAll("[data-symbol]").forEach(b=>b.onclick=()=>{symbol=b.dataset.symbol;document.querySelectorAll("[data-symbol]").forEach(x=>x.classList.toggle("active",x===b));loadAnalysis()});$("refresh").onclick=()=>{loadStatus();loadOverview();loadAnalysis()};loadStatus();loadOverview();loadAnalysis();
-</script></body></html>
+
+const API = "https://nifty-sensex-trader.onrender.com";
+
+let symbol = "NIFTY";
+let tf = "15m";
+
+const $ = id => document.getElementById(id);
+
+
+function fmt(value){
+
+    if(value === null || value === undefined){
+        return "—";
+    }
+
+    const number = Number(value);
+
+    if(!Number.isFinite(number)){
+        return "—";
+    }
+
+    return number.toLocaleString("en-IN", {
+        maximumFractionDigits: 2
+    });
+}
+
+
+function setSignalStyle(element, signal){
+
+    element.className = "value";
+
+    const value = String(signal || "").toUpperCase();
+
+    if(value.includes("CALL") || value.includes("BULLISH")){
+        element.classList.add("good");
+    }
+    else if(value.includes("PUT") || value.includes("BEARISH")){
+        element.classList.add("bad");
+    }
+    else{
+        element.classList.add("warn");
+    }
+}
+
+
+async function fetchJSON(url){
+
+    const response = await fetch(url);
+
+    let data;
+
+    try{
+        data = await response.json();
+    }
+    catch(error){
+        throw new Error("Server का response समझ नहीं आया।");
+    }
+
+    if(!response.ok){
+
+        const message =
+            typeof data.detail === "string"
+            ? data.detail
+            : JSON.stringify(data.detail || data);
+
+        throw new Error(message);
+    }
+
+    return data;
+}
+
+
+// BROKER STATUS
+
+async function loadStatus(){
+
+    try{
+
+        const data = await fetchJSON(API + "/api/status");
+
+        $("status").textContent =
+            data.live_data
+            ? "● LIVE"
+            : "● " + (data.mode || "CONNECTED");
+
+        $("status").className =
+            "pill " + (data.live_data ? "good" : "warn");
+
+        $("notice").textContent =
+            data.message || "Angel One connection status received.";
+
+    }
+    catch(error){
+
+        $("status").textContent = "API unavailable";
+
+        $("notice").textContent =
+            "Backend से संपर्क नहीं हो पाया। Render service जाँचें।";
+    }
+}
+
+
+// MARKET OVERVIEW
+
+async function loadOverview(){
+
+    try{
+
+        const data = await fetchJSON(
+            API + "/api/market/overview"
+        );
+
+        for(const name of ["NIFTY","SENSEX"]){
+
+            const market = data.markets[name] || {};
+
+            $(name.toLowerCase()).textContent =
+                fmt(market.price);
+
+            $(name.toLowerCase() + "Mode").textContent =
+                market.mode || "डेटा उपलब्ध नहीं";
+        }
+
+    }
+    catch(error){
+        console.log("Overview error:", error);
+    }
+}
+
+
+// SINGLE TIMEFRAME ANALYSIS
+
+async function loadAnalysis(){
+
+    $("analysisStatus").textContent =
+        "Market analysis लोड हो रहा है…";
+
+    try{
+
+        const data = await fetchJSON(
+            API + "/api/market/analysis?symbol="
+            + encodeURIComponent(symbol)
+            + "&timeframe="
+            + encodeURIComponent(tf)
+        );
+
+        const signal = data.signal || {};
+        const indicators = data.indicators || {};
+
+        $("price").textContent = fmt(data.price);
+
+        $("signal").textContent =
+            signal.signal || "WAIT";
+
+        setSignalStyle($("signal"), signal.signal);
+
+        $("ema20").textContent =
+            fmt(indicators.ema_20);
+
+        $("ema50").textContent =
+            fmt(indicators.ema_50);
+
+        $("rsi").textContent =
+            fmt(indicators.rsi);
+
+        $("entry").textContent =
+            fmt(signal.entry);
+
+        $("sl").textContent =
+            fmt(signal.stop_loss);
+
+        $("target").textContent =
+            fmt(signal.target);
+
+        $("updated").textContent =
+            data.updated_at
+            ? new Date(data.updated_at).toLocaleString("en-IN")
+            : "—";
+
+        $("reason").textContent =
+            signal.reason || "";
+
+        $("analysisStatus").textContent =
+            symbol + " • " + data.timeframe_label;
+
+    }
+    catch(error){
+
+        $("analysisStatus").textContent =
+            "डेटा उपलब्ध नहीं: " + error.message;
+
+        $("price").textContent = "—";
+
+        $("signal").textContent = "WAIT";
+
+        setSignalStyle($("signal"), "WAIT");
+
+        for(const id of [
+            "ema20","ema50","rsi","entry","sl","target"
+        ]){
+            $(id).textContent = "—";
+        }
+
+        $("reason").textContent =
+            "Market data उपलब्ध होने पर analysis दिखाई देगा।";
+    }
+}
+
+
+// GEMINI AI ANALYSIS
+
+async function loadAI(){
+
+    const button = $("refreshAI");
+
+    button.disabled = true;
+
+    $("aiStatus").textContent =
+        "Gemini AI से हिंदी Analysis प्राप्त हो रहा है…";
+
+    $("aiText").textContent =
+        "कृपया इंतजार करें…";
+
+    try{
+
+        const data = await fetchJSON(
+            API + "/api/market/ai-analysis?symbol="
+            + encodeURIComponent(symbol)
+        );
+
+        const market = data.market_analysis || {};
+
+        const confirmation = market.confirmation || {};
+
+        $("aiSignal").textContent =
+            data.original_signal || market.signal || "WAIT";
+
+        setSignalStyle(
+            $("aiSignal"),
+            data.original_signal || market.signal
+        );
+
+        $("aiDirection").textContent =
+            "Market Direction: "
+            + (data.original_direction || market.direction || "NEUTRAL");
+
+        $("aiDaily").textContent =
+            (confirmation.daily?.direction || "—")
+            + " / "
+            + (confirmation.daily?.signal || "—");
+
+        $("aiHourly").textContent =
+            (confirmation.one_hour?.direction || "—")
+            + " / "
+            + (confirmation.one_hour?.signal || "—");
+
+        $("aiFifteen").textContent =
+            (confirmation.fifteen_minute?.direction || "—")
+            + " / "
+            + (confirmation.fifteen_minute?.signal || "—");
+
+        $("aiText").textContent =
+            data.ai_analysis_hindi ||
+            "Gemini ने कोई हिंदी व्याख्या नहीं दी।";
+
+        $("aiModel").textContent =
+            "AI Model: " + (data.ai_model || "Configured model");
+
+        $("aiStatus").textContent =
+            data.status === "AI_ANALYSIS_SUCCESS"
+            ? "✓ Gemini AI Analysis सफल"
+            : "AI Analysis प्राप्त हुआ";
+
+    }
+    catch(error){
+
+        $("aiStatus").textContent =
+            "AI Analysis उपलब्ध नहीं: " + error.message;
+
+        $("aiText").textContent =
+            "Gemini API या Market Data में समस्या हो सकती है। थोड़ी देर बाद दोबारा प्रयास करें।";
+
+        $("aiSignal").textContent = "—";
+        $("aiDirection").textContent = "—";
+        $("aiDaily").textContent = "—";
+        $("aiHourly").textContent = "—";
+        $("aiFifteen").textContent = "—";
+        $("aiModel").textContent = "";
+
+    }
+    finally{
+
+        button.disabled = false;
+    }
+}
+
+
+// TIMEFRAME BUTTONS
+
+document.querySelectorAll("[data-tf]").forEach(button => {
+
+    button.onclick = () => {
+
+        tf = button.dataset.tf;
+
+        document.querySelectorAll("[data-tf]").forEach(item => {
+            item.classList.toggle("active", item === button);
+        });
+
+        loadAnalysis();
+    };
+
+});
+
+
+// SYMBOL BUTTONS
+
+document.querySelectorAll("[data-symbol]").forEach(button => {
+
+    button.onclick = () => {
+
+        symbol = button.dataset.symbol;
+
+        document.querySelectorAll("[data-symbol]").forEach(item => {
+            item.classList.toggle("active", item === button);
+        });
+
+        loadAnalysis();
+        loadAI();
+    };
+
+});
+
+
+// REFRESH BUTTONS
+
+$("refresh").onclick = () => {
+
+    loadStatus();
+    loadOverview();
+    loadAnalysis();
+};
+
+
+$("refreshAI").onclick = () => {
+
+    loadAI();
+};
+
+
+// INITIAL LOAD
+
+loadStatus();
+loadOverview();
+loadAnalysis();
+loadAI();
+
+</script>
+
+</body>
+</html>
