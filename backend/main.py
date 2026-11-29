@@ -1379,7 +1379,7 @@ Write the answer in Hindi.
                     "maxOutputTokens": 1000
                 }
             },
-            timeout=45
+            timeout=(10, 90)
         )
 
         if response.status_code != 200:
