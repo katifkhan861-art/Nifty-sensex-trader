@@ -639,3 +639,87 @@ def calculate_vwap_volume_profile(
             "status": "UNAVAILABLE",
             "message": str(error)
         }
+def get_nifty_futures_candles(timeframe="15m"):
+    """
+    Nearest expiry NIFTY Futures ki historical candles
+    aur actual traded volume fetch karta hai.
+    """
+
+    if timeframe not in INTERVALS:
+        raise ValueError("Unsupported timeframe")
+
+    from angel_option_chain import get_nifty_futures_contract
+
+    contract = get_nifty_futures_contract()
+
+    if contract.get("status") != "SUCCESS":
+        return {
+            "status": "UNAVAILABLE",
+            "message": contract.get("message", "Futures contract unavailable"),
+            "candles": [],
+        }
+
+    now_ist = datetime.now(IST)
+
+    days = {
+        "15m": 30,
+        "1h": 60,
+        "1d": 365,
+    }[timeframe]
+
+    params = {
+        "exchange": "NFO",
+        "symboltoken": contract["token"],
+        "interval": INTERVALS[timeframe],
+        "fromdate": (
+            now_ist - timedelta(days=days)
+        ).strftime("%Y-%m-%d 09:00"),
+        "todate": now_ist.strftime("%Y-%m-%d 15:30"),
+    }
+
+    try:
+        api = get_api()
+
+        result = api_request(
+            lambda: api.getCandleData(params)
+        )
+
+        candles = []
+
+        for candle in result.get("data") or []:
+            if not isinstance(candle, (list, tuple)) or len(candle) < 6:
+                continue
+
+            try:
+                candles.append({
+                    "time": candle[0],
+                    "open": float(candle[1]),
+                    "high": float(candle[2]),
+                    "low": float(candle[3]),
+                    "close": float(candle[4]),
+                    "volume": float(candle[5]),
+                })
+            except (TypeError, ValueError):
+                continue
+
+        return {
+            "status": "SUCCESS" if candles else "UNAVAILABLE",
+            "symbol": contract["tradingsymbol"],
+            "token": contract["token"],
+            "expiry": contract["expiry"],
+            "timeframe": timeframe,
+            "candle_count": len(candles),
+            "candles": candles,
+            "total_volume": sum(c["volume"] for c in candles),
+            "live": False,
+            "trading_signal_allowed": False,
+        }
+
+    except Exception as error:
+        return {
+            "status": "UNAVAILABLE",
+            "message": str(error),
+            "candles": [],
+            "live": False,
+            "trading_signal_allowed": False,
+        }
