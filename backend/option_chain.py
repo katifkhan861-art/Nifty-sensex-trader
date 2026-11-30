@@ -23,6 +23,8 @@ _ws_thread = None
 _ws_started = False
 _ws_status = "NOT_STARTED"
 
+_subscribed_tokens = set()
+
 
 def now_ist():
     return datetime.now(IST)
@@ -205,6 +207,7 @@ def start_nifty_option_websocket(
     global _ws_thread
     global _ws_started
     global _ws_status
+    global _subscribed_tokens
 
     if _ws_started:
         return {
@@ -235,19 +238,25 @@ def start_nifty_option_websocket(
         }
 
     try:
+        subscription = contracts_result[
+            "websocket_subscription"
+        ]
+
+        _subscribed_tokens = {
+            str(token)
+            for group in subscription["tokenList"]
+            for token in group["tokens"]
+        }
+
+        with _quote_lock:
+            _option_quotes.clear()
+
         _option_ws = SmartWebSocketV2(
             jwt_token,
             api_key,
             client_code,
             feed_token,
         )
-
-        subscription = contracts_result[
-            "websocket_subscription"
-        ]
-
-        with _quote_lock:
-            _option_quotes.clear()
 
         def on_open(wsapp):
             global _ws_status
@@ -271,27 +280,33 @@ def start_nifty_option_websocket(
 
             token = str(message.get("token", ""))
 
-            if not token:
+            if token not in _subscribed_tokens:
                 return
 
             try:
                 raw_ltp = int(
                     message.get("last_traded_price", 0)
                 )
+
                 open_interest = int(
                     message.get("open_interest", 0)
                 )
+
                 volume = int(
                     message.get("volume_trade_for_the_day", 0)
                 )
+
                 exchange_timestamp = int(
                     message.get("exchange_timestamp", 0)
                 )
 
-                if raw_ltp <= 0 or open_interest < 0 or volume < 0:
+                if raw_ltp <= 0:
                     return
 
-                # Angel One WebSocket LTP is in paise.
+                if open_interest < 0 or volume < 0:
+                    return
+
+                # Angel One LTP is received in paise.
                 ltp_rupees = raw_ltp / 100.0
 
                 quote = {
@@ -300,7 +315,7 @@ def start_nifty_option_websocket(
                     "open_interest": open_interest,
                     "volume": volume,
 
-                    # Do not use the corrupted/unverified feed field.
+                    # Unverified feed percentage is deliberately ignored.
                     "oi_change": None,
                     "oi_change_percent": None,
                     "oi_change_status": "UNAVAILABLE_UNVERIFIED",
@@ -314,7 +329,7 @@ def start_nifty_option_websocket(
 
                 _ws_status = "RECEIVING_DATA"
 
-            except (TypeError, ValueError, OverflowError):
+            except (ValueError, TypeError, OverflowError):
                 return
 
         def on_error(wsapp, error):
@@ -343,6 +358,7 @@ def start_nifty_option_websocket(
             target=_option_ws.connect,
             daemon=True,
         )
+
         _ws_thread.start()
 
         return {
@@ -360,18 +376,49 @@ def start_nifty_option_websocket(
         }
 
 
-def get_live_option_quotes():
+def get_live_option_quotes(max_age_seconds=180):
+    current_time = now_ist()
+
     with _quote_lock:
-        quotes = list(_option_quotes.values())
+        all_quotes = list(_option_quotes.values())
+
+    fresh_quotes = []
+
+    for quote in all_quotes:
+        try:
+            received_at = datetime.fromisoformat(
+                quote["received_at"]
+            )
+
+            age = (
+                current_time - received_at
+            ).total_seconds()
+
+            if 0 <= age <= max_age_seconds:
+                fresh_quotes.append(quote)
+
+        except (ValueError, TypeError, KeyError):
+            continue
+
+    is_live = (
+        _ws_status == "RECEIVING_DATA"
+        and len(fresh_quotes) > 0
+    )
 
     return {
-        "status": _ws_status,
-        "updated_at": now_ist().isoformat(),
-        "quote_count": len(quotes),
-        "quotes": quotes,
-        "live": (
-            _ws_status == "RECEIVING_DATA"
-            and len(quotes) > 0
+        "status": (
+            "RECEIVING_DATA"
+            if is_live
+            else _ws_status
         ),
+        "symbol": "NIFTY",
+        "quote_count": len(fresh_quotes),
+        "quotes": fresh_quotes,
+        "live": is_live,
         "trading_signal_allowed": False,
+        "updated_at": current_time.isoformat(),
+        "note": (
+            "OI change, PCR and trading signals remain disabled "
+            "until independently verified."
+        ),
     }
