@@ -23,6 +23,7 @@ from market_data import (
     get_market_quote,
     get_historical_candles,
     calculate_vwap_volume_profile,
+get_nifty_futures_candles,
 )
 from indicators import calculate_indicators
 from signals import generate_signal
