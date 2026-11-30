@@ -1,4 +1,5 @@
-from angel_option_chain import get_nifty_option_contractsfrom option_chain import get_option_chain
+from angel_option_chain import get_nifty_option_contracts
+from option_chain import get_option_chain
 import os
 import math
 import re
