@@ -1738,3 +1738,23 @@ def vwap_volume_profile_api(
                 + str(error)
             ),
         )
+@app.get("/api/market/candle-volume-test")
+def candle_volume_test(symbol: str = "NIFTY", timeframe: str = "15m"):
+    candles = get_historical_candles(symbol, timeframe)
+
+    return {
+        "symbol": symbol,
+        "timeframe": timeframe,
+        "candle_count": len(candles),
+        "last_10_candles": [
+            {
+                "time": c.get("time"),
+                "close": c.get("close"),
+                "volume": c.get("volume")
+            }
+            for c in candles[-10:]
+        ],
+        "total_volume": sum(
+            c.get("volume", 0) for c in candles
+        )
+    }
