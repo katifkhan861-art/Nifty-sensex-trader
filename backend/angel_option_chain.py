@@ -26,6 +26,7 @@ _ws_started = False
 _ws_status = "NOT_STARTED"
 
 _subscribed_tokens = set()
+_active_contracts = {}
 _baseline_date = None
 
 
@@ -211,6 +212,7 @@ def start_nifty_option_websocket(
     global _ws_started
     global _ws_status
     global _subscribed_tokens
+    global _active_contracts
     global _baseline_date
 
     if _ws_started:
@@ -246,11 +248,19 @@ def start_nifty_option_websocket(
             "websocket_subscription"
         ]
 
-        _subscribed_tokens = {
-            str(token)
-            for group in subscription["tokenList"]
-            for token in group["tokens"]
+        _active_contracts = {
+            str(item["token"]): item
+            for item in contracts_result.get("contracts", [])
+            if item.get("token")
         }
+
+        _subscribed_tokens = set(_active_contracts)
+
+        if not _subscribed_tokens:
+            return {
+                "status": "ERROR",
+                "message": "No option tokens available.",
+            }
 
         with _quote_lock:
             _option_quotes.clear()
@@ -316,7 +326,7 @@ def start_nifty_option_websocket(
                 current_time = now_ist()
                 today = current_time.date()
 
-                # LTP conversion as used in the existing feed code.
+                # Existing feed conversion assumption.
                 ltp_rupees = raw_ltp / 100.0
 
                 oi_change = None
@@ -328,7 +338,7 @@ def start_nifty_option_websocket(
 
                 with _quote_lock:
 
-                    # Reset OI baselines when a new IST date begins.
+                    # Reset baseline on a new IST date.
                     if _baseline_date != today:
                         _oi_baselines.clear()
                         _baseline_date = today
@@ -336,7 +346,7 @@ def start_nifty_option_websocket(
                     market_open = time(9, 15)
                     market_close = time(15, 30)
 
-                    # Capture the first valid OI during market hours.
+                    # Capture first received OI during market hours.
                     if (
                         market_open <= current_time.time()
                         <= market_close
@@ -367,8 +377,16 @@ def start_nifty_option_websocket(
                         else:
                             oi_change_status = "CALCULATED_SINCE_CAPTURE"
 
+                    contract = _active_contracts.get(token, {})
+
                     quote = {
                         "token": token,
+                        "symbol": contract.get("symbol"),
+                        "strike": contract.get("strike"),
+                        "option_type": contract.get("option_type"),
+                        "expiry": contract.get("expiry"),
+                        "lot_size": contract.get("lot_size"),
+
                         "ltp": ltp_rupees,
                         "open_interest": open_interest,
                         "volume": volume,
@@ -488,7 +506,7 @@ def get_live_option_quotes(max_age_seconds=180):
         "quotes": fresh_quotes,
         "live": is_live,
 
-        # Keep trading signals disabled until full data validation.
+        # Trading signals remain disabled pending validation.
         "trading_signal_allowed": False,
 
         "oi_change_basis": (
