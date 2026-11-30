@@ -23,7 +23,6 @@ from market_data import (
     get_historical_candles,
     calculate_vwap_volume_profile,
 )
-)
 from indicators import calculate_indicators
 from signals import generate_signal
 from institutional_data import get_institutional_data
