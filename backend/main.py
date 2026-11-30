@@ -1759,3 +1759,17 @@ def candle_volume_test(symbol: str = "NIFTY", timeframe: str = "15m"):
             c.get("volume", 0) for c in candles
         )
     }
+# =========================================================
+# NIFTY FUTURES CONTRACT API
+# =========================================================
+
+@app.get("/api/market/futures-contract")
+def nifty_futures_contract_api(expiry: str = None):
+
+    result = get_nifty_futures_contract(expiry=expiry)
+
+    return {
+        **result,
+        "updated_at": now_ist().isoformat(),
+        "trading_signal_allowed": False,
+    }
