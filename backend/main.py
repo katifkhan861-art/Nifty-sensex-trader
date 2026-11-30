@@ -1,4 +1,9 @@
-from angel_option_chain import get_nifty_option_contracts
+from angel_option_chain import (
+    get_nifty_option_contracts,
+    start_nifty_option_websocket,
+    get_live_option_quotes,
+)
+from smartapi_client import connect_angel
 from option_chain import get_option_chain
 import os
 import math
@@ -1552,3 +1557,109 @@ def option_contracts_api(
         result["trading_signal_allowed"] = False
 
     return result
+# =========================================================
+# ANGEL ONE LIVE OPTION WEBSOCKET APIs
+# =========================================================
+
+@app.get("/api/market/option-ws/start")
+def start_option_ws(
+    spot: float,
+    expiry: str = None,
+    strike_count: int = 10,
+):
+    try:
+        contracts = get_nifty_option_contracts(
+            spot=spot,
+            expiry=expiry,
+            strike_count=strike_count,
+        )
+
+        if contracts.get("status") != "SUCCESS":
+            return {
+                "status": "ERROR",
+                "live": False,
+                "trading_signal_allowed": False,
+                "contracts": contracts,
+            }
+
+        smart_api = connect_angel()
+
+        ws_result = start_nifty_option_websocket(
+            smart_api,
+            contracts,
+        )
+
+        return {
+            "status": ws_result.get("status"),
+            "websocket": ws_result,
+            "symbol": "NIFTY",
+            "expiry": contracts.get("expiry"),
+            "atm_strike": contracts.get("atm_strike"),
+            "contract_count": contracts.get("contract_count"),
+            "live": False,
+            "trading_signal_allowed": False,
+            "note": (
+                "Connection started. Live data must be "
+                "verified separately."
+            ),
+        }
+
+    except Exception as error:
+        return {
+            "status": "ERROR",
+            "live": False,
+            "trading_signal_allowed": False,
+            "message": str(error),
+        }
+
+
+@app.get("/api/market/option-ws/live")
+def live_option_ws():
+    try:
+        result = get_live_option_quotes()
+
+        current_time = now_ist()
+        fresh_quotes = []
+
+        for quote in result.get("quotes", []):
+            received_at = parse_datetime(
+                quote.get("received_at")
+            )
+
+            if received_at is None:
+                continue
+
+            age = (
+                current_time - received_at
+            ).total_seconds()
+
+            if 0 <= age <= 180:
+                fresh_quotes.append(quote)
+
+        live = (
+            result.get("status") == "RECEIVING_DATA"
+            and len(fresh_quotes) > 0
+        )
+
+        return {
+            "status": result.get("status"),
+            "symbol": "NIFTY",
+            "quote_count": len(fresh_quotes),
+            "quotes": fresh_quotes,
+            "live": live,
+            "trading_signal_allowed": False,
+            "updated_at": current_time.isoformat(),
+            "note": (
+                "Live status requires fresh WebSocket "
+                "quotes. Values must be validated before "
+                "using them for trading."
+            ),
+        }
+
+    except Exception as error:
+        return {
+            "status": "ERROR",
+            "live": False,
+            "trading_signal_allowed": False,
+            "message": str(error),
+        }
