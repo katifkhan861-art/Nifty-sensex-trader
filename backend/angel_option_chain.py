@@ -616,3 +616,96 @@ def get_nifty_futures_contract(expiry=None):
             "live": False,
             "trading_signal_allowed": False,
         }
+def get_nifty_option_greeks(smart_api, expiry):
+    """
+    Angel One se NIFTY ke strike-wise Option Greeks aur IV.
+    """
+
+    try:
+        expiry = str(expiry).strip().upper()
+
+        datetime.strptime(expiry, "%d%b%Y")
+
+        response = smart_api.optionGreek({
+            "name": "NIFTY",
+            "expirydate": expiry,
+        })
+
+        if not isinstance(response, dict):
+            raise ValueError("Invalid Option Greeks response")
+
+        if response.get("status") is not True:
+            return {
+                "status": "UNAVAILABLE",
+                "symbol": "NIFTY",
+                "expiry": expiry,
+                "live": False,
+                "trading_signal_allowed": False,
+                "message": response.get("message", "Angel One API failed"),
+            }
+
+        rows = response.get("data") or []
+
+        if not isinstance(rows, list) or not rows:
+            return {
+                "status": "UNAVAILABLE",
+                "symbol": "NIFTY",
+                "expiry": expiry,
+                "live": False,
+                "trading_signal_allowed": False,
+                "message": "Option Greeks data unavailable",
+            }
+
+        greeks = []
+
+        for row in rows:
+            try:
+                strike = float(row["strikePrice"])
+                iv = float(row["impliedVolatility"])
+
+                if strike <= 0 or iv < 0:
+                    continue
+
+                option_type = str(row.get("optionType", "")).upper()
+
+                if option_type not in ("CE", "PE"):
+                    continue
+
+                greeks.append({
+                    "strike": strike,
+                    "option_type": option_type,
+                    "iv": iv,
+                    "delta": float(row.get("delta", 0)),
+                    "gamma": float(row.get("gamma", 0)),
+                    "theta": float(row.get("theta", 0)),
+                    "vega": float(row.get("vega", 0)),
+                    "trade_volume": float(row.get("tradeVolume", 0)),
+                })
+
+            except (ValueError, TypeError, KeyError):
+                continue
+
+        if not greeks:
+            raise ValueError("No valid NIFTY Greeks records")
+
+        return {
+            "status": "SUCCESS",
+            "symbol": "NIFTY",
+            "expiry": expiry,
+            "count": len(greeks),
+            "greeks": greeks,
+            "source": "Angel One Option Greeks API",
+            "live": False,
+            "trading_signal_allowed": False,
+            "note": "IV and Greeks data received. Freshness and market-time validation pending.",
+        }
+
+    except Exception as error:
+        return {
+            "status": "UNAVAILABLE",
+            "symbol": "NIFTY",
+            "expiry": expiry,
+            "live": False,
+            "trading_signal_allowed": False,
+            "message": str(error),
+        }
