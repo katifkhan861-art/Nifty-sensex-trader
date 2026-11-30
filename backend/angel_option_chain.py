@@ -1,7 +1,8 @@
+
 import requests
 import threading
 
-from datetime import datetime
+from datetime import datetime, time
 from zoneinfo import ZoneInfo
 
 from SmartApi.smartWebSocketV2 import SmartWebSocketV2
@@ -15,6 +16,8 @@ MASTER_URL = (
 )
 
 _option_quotes = {}
+_oi_baselines = {}
+
 _quote_lock = threading.Lock()
 
 _option_ws = None
@@ -23,6 +26,7 @@ _ws_started = False
 _ws_status = "NOT_STARTED"
 
 _subscribed_tokens = set()
+_baseline_date = None
 
 
 def now_ist():
@@ -207,6 +211,7 @@ def start_nifty_option_websocket(
     global _ws_started
     global _ws_status
     global _subscribed_tokens
+    global _baseline_date
 
     if _ws_started:
         return {
@@ -249,6 +254,8 @@ def start_nifty_option_websocket(
 
         with _quote_lock:
             _option_quotes.clear()
+            _oi_baselines.clear()
+            _baseline_date = None
 
         _option_ws = SmartWebSocketV2(
             jwt_token,
@@ -273,6 +280,7 @@ def start_nifty_option_websocket(
 
         def on_data(wsapp, message):
             global _ws_status
+            global _baseline_date
 
             if not isinstance(message, dict):
                 return
@@ -302,33 +310,88 @@ def start_nifty_option_websocket(
                 if raw_ltp <= 0:
                     return
 
-                if open_interest < 0 or volume < 0:
+                if open_interest <= 0 or volume < 0:
                     return
 
-                # Angel One LTP is received in paise.
+                current_time = now_ist()
+                today = current_time.date()
+
+                # LTP conversion as used in the existing feed code.
                 ltp_rupees = raw_ltp / 100.0
 
-                quote = {
-                    "token": token,
-                    "ltp": ltp_rupees,
-                    "open_interest": open_interest,
-                    "volume": volume,
+                oi_change = None
+                oi_change_percent = None
+                baseline_oi = None
+                baseline_at = None
 
-                    # Unverified feed percentage is deliberately ignored.
-                    "oi_change": None,
-                    "oi_change_percent": None,
-                    "oi_change_status": "UNAVAILABLE_UNVERIFIED",
-
-                    "exchange_timestamp": exchange_timestamp,
-                    "received_at": now_ist().isoformat(),
-                }
+                oi_change_status = "BASELINE_NOT_CAPTURED"
 
                 with _quote_lock:
+
+                    # Reset OI baselines when a new IST date begins.
+                    if _baseline_date != today:
+                        _oi_baselines.clear()
+                        _baseline_date = today
+
+                    market_open = time(9, 15)
+                    market_close = time(15, 30)
+
+                    # Capture the first valid OI during market hours.
+                    if (
+                        market_open <= current_time.time()
+                        <= market_close
+                    ):
+                        if token not in _oi_baselines:
+                            _oi_baselines[token] = {
+                                "open_interest": open_interest,
+                                "captured_at": current_time.isoformat(),
+                            }
+
+                    baseline = _oi_baselines.get(token)
+
+                    if baseline:
+                        baseline_oi = baseline["open_interest"]
+                        baseline_at = baseline["captured_at"]
+
+                        oi_change = (
+                            open_interest - baseline_oi
+                        )
+
+                        if baseline_oi > 0:
+                            oi_change_percent = (
+                                oi_change / baseline_oi
+                            ) * 100.0
+
+                        if open_interest == baseline_oi:
+                            oi_change_status = "BASELINE_CAPTURED"
+                        else:
+                            oi_change_status = "CALCULATED_SINCE_CAPTURE"
+
+                    quote = {
+                        "token": token,
+                        "ltp": ltp_rupees,
+                        "open_interest": open_interest,
+                        "volume": volume,
+
+                        "baseline_oi": baseline_oi,
+                        "baseline_at": baseline_at,
+                        "oi_change": oi_change,
+                        "oi_change_percent": oi_change_percent,
+                        "oi_change_status": oi_change_status,
+
+                        "exchange_timestamp": exchange_timestamp,
+                        "received_at": current_time.isoformat(),
+                    }
+
                     _option_quotes[token] = quote
 
                 _ws_status = "RECEIVING_DATA"
 
-            except (ValueError, TypeError, OverflowError):
+            except (
+                ValueError,
+                TypeError,
+                OverflowError,
+            ):
                 return
 
         def on_error(wsapp, error):
@@ -396,12 +459,21 @@ def get_live_option_quotes(max_age_seconds=180):
             if 0 <= age <= max_age_seconds:
                 fresh_quotes.append(quote)
 
-        except (ValueError, TypeError, KeyError):
+        except (
+            ValueError,
+            TypeError,
+            KeyError,
+        ):
             continue
 
     is_live = (
         _ws_status == "RECEIVING_DATA"
         and len(fresh_quotes) > 0
+    )
+
+    baseline_count = sum(
+        1 for quote in fresh_quotes
+        if quote.get("baseline_oi") is not None
     )
 
     return {
@@ -412,12 +484,23 @@ def get_live_option_quotes(max_age_seconds=180):
         ),
         "symbol": "NIFTY",
         "quote_count": len(fresh_quotes),
+        "baseline_count": baseline_count,
         "quotes": fresh_quotes,
         "live": is_live,
+
+        # Keep trading signals disabled until full data validation.
         "trading_signal_allowed": False,
+
+        "oi_change_basis": (
+            "Change from the first valid OI captured during "
+            "the current trading session, not official 9:15 OI."
+        ),
+
         "updated_at": current_time.isoformat(),
+
         "note": (
-            "OI change, PCR and trading signals remain disabled "
-            "until independently verified."
+            "OI baseline is stored in RAM and resets after "
+            "a Render restart. PCR, IV, Max Pain and trading "
+            "signals remain disabled until independently verified."
         ),
     }
