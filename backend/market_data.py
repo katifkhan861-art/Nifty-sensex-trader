@@ -2,7 +2,9 @@
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 from threading import Lock
+from collections import defaultdict
 import time
+import math
 
 from smartapi_client import connect_angel
 
@@ -38,7 +40,6 @@ _blocked_until = 0
 
 _cache = {}
 
-# Angel One FULL quote timestamp fields
 TIMESTAMP_KEYS = {
     "exchfeedtime",
     "exchtradetime",
@@ -116,11 +117,6 @@ def api_request(function):
 
 
 def normalize_timestamp(value):
-    """
-    Actual broker timestamp ko IST ISO format mein convert karta hai.
-    Server ka current time exchange timestamp nahi banaya jata.
-    """
-
     if value is None:
         return None
 
@@ -128,7 +124,6 @@ def normalize_timestamp(value):
         try:
             stamp = float(value)
 
-            # Milliseconds ko seconds mein convert karein.
             if stamp > 100000000000:
                 stamp = stamp / 1000
 
@@ -154,7 +149,6 @@ def normalize_timestamp(value):
     if not value:
         return None
 
-    # ISO timestamp
     try:
         parsed = datetime.fromisoformat(
             value.replace("Z", "+00:00")
@@ -192,15 +186,9 @@ def normalize_timestamp(value):
 
 
 def find_exchange_timestamp(data):
-    """
-    FULL quote mein exchange feed/trade timestamp dhoondhta hai.
-    Feed time ko priority deta hai.
-    """
-
     if not isinstance(data, dict):
         return None, None
 
-    # Pehle preferred timestamp fields check karein.
     preferred_keys = [
         "exchFeedTime",
         "exchTradeTime",
@@ -215,9 +203,14 @@ def find_exchange_timestamp(data):
     for preferred in preferred_keys:
         for key, value in data.items():
 
-            if str(key).lower().replace("_", "").replace("-", "") != (
-                preferred.lower()
-            ):
+            normalized_key = (
+                str(key)
+                .lower()
+                .replace("_", "")
+                .replace("-", "")
+            )
+
+            if normalized_key != preferred.lower():
                 continue
 
             timestamp = normalize_timestamp(value)
@@ -225,7 +218,6 @@ def find_exchange_timestamp(data):
             if timestamp:
                 return timestamp, key
 
-    # Nested dictionaries mein bhi search.
     for value in data.values():
         if isinstance(value, dict):
             timestamp, source = find_exchange_timestamp(value)
@@ -275,7 +267,6 @@ def get_market_quote(symbol="NIFTY"):
         item = SYMBOLS[symbol]
         api = get_api()
 
-        # Angel One FULL Market Data request
         result = api_request(
             lambda: api.getMarketData(
                 "FULL",
@@ -288,7 +279,6 @@ def get_market_quote(symbol="NIFTY"):
         )
 
         response_data = result.get("data") or {}
-
         fetched = response_data.get("fetched") or []
 
         if not isinstance(fetched, list):
@@ -298,7 +288,6 @@ def get_market_quote(symbol="NIFTY"):
 
         raw_data = None
 
-        # Sirf requested token ka data lena hai.
         for quote in fetched:
             if not isinstance(quote, dict):
                 continue
@@ -321,20 +310,14 @@ def get_market_quote(symbol="NIFTY"):
             find_exchange_timestamp(raw_data)
         )
 
-        # FULL response mein ltp hota hai.
-        # Main.py ke existing quote structure ke liye
-        # data field mein raw quote rakha gaya hai.
         data = {
             "connected": True,
             "symbol": symbol,
             "data": raw_data,
-
             "exchange_timestamp": exchange_timestamp,
             "timestamp": exchange_timestamp,
-
             "quote_timestamp_source": timestamp_source,
             "market_data_mode": "FULL",
-
             "quote_received_at": datetime.now(
                 IST
             ).isoformat()
@@ -390,11 +373,9 @@ def get_historical_candles(
         "exchange": item["exchange"],
         "symboltoken": item["token"],
         "interval": INTERVALS[timeframe],
-
         "fromdate": (
             now_ist - timedelta(days=days)
         ).strftime("%Y-%m-%d 09:00"),
-
         "todate": now_ist.strftime(
             "%Y-%m-%d 15:30"
         )
@@ -405,7 +386,6 @@ def get_historical_candles(
     )
 
     candles = result.get("data") or []
-
     data = []
 
     for candle in candles:
@@ -435,3 +415,227 @@ def get_historical_candles(
     }
 
     return data
+
+
+def _candle_datetime(value):
+    timestamp = normalize_timestamp(value)
+
+    if not timestamp:
+        return None
+
+    try:
+        return datetime.fromisoformat(timestamp)
+    except ValueError:
+        return None
+
+
+def calculate_vwap_volume_profile(
+    candles,
+    value_area_percent=70,
+    bin_size=10
+):
+    """
+    Latest trading session ka VWAP aur approximate
+    Volume Profile calculate karta hai.
+
+    Volume ko candle ke typical price par assign kiya jata hai.
+    Yeh tick-by-tick exchange Volume Profile nahi hai.
+    """
+
+    try:
+        if not candles:
+            return {
+                "status": "UNAVAILABLE",
+                "message": "Candle data unavailable."
+            }
+
+        if not 1 <= value_area_percent <= 100:
+            raise ValueError("Invalid value area percentage")
+
+        if bin_size <= 0:
+            raise ValueError("Bin size must be positive")
+
+        valid = []
+
+        for candle in candles:
+            try:
+                candle_time = _candle_datetime(
+                    candle.get("time")
+                )
+
+                high = float(candle["high"])
+                low = float(candle["low"])
+                close = float(candle["close"])
+                volume = float(candle["volume"])
+
+                if (
+                    candle_time is None
+                    or high < low
+                    or close <= 0
+                    or volume < 0
+                ):
+                    continue
+
+                typical_price = (
+                    high + low + close
+                ) / 3.0
+
+                valid.append({
+                    "datetime": candle_time,
+                    "high": high,
+                    "low": low,
+                    "close": close,
+                    "volume": volume,
+                    "typical_price": typical_price
+                })
+
+            except (
+                TypeError,
+                ValueError,
+                KeyError,
+            ):
+                continue
+
+        if not valid:
+            return {
+                "status": "UNAVAILABLE",
+                "message": "No valid candles available."
+            }
+
+        # Latest trading date only.
+        latest_date = max(
+            item["datetime"].date()
+            for item in valid
+        )
+
+        session = [
+            item for item in valid
+            if item["datetime"].date() == latest_date
+        ]
+
+        session.sort(
+            key=lambda item: item["datetime"]
+        )
+
+        total_volume = sum(
+            item["volume"] for item in session
+        )
+
+        if total_volume <= 0:
+            return {
+                "status": "UNAVAILABLE",
+                "message": "Session volume is zero."
+            }
+
+        # Session VWAP.
+        weighted_value = sum(
+            item["typical_price"] * item["volume"]
+            for item in session
+        )
+
+        vwap = weighted_value / total_volume
+
+        last_close = session[-1]["close"]
+
+        if last_close > vwap:
+            vwap_position = "ABOVE_VWAP"
+        elif last_close < vwap:
+            vwap_position = "BELOW_VWAP"
+        else:
+            vwap_position = "AT_VWAP"
+
+        # Approximate Volume Profile.
+        profile = defaultdict(float)
+
+        for item in session:
+            price = item["typical_price"]
+
+            bucket = (
+                math.floor(price / bin_size)
+                * bin_size
+            )
+
+            profile[bucket] += item["volume"]
+
+        if not profile:
+            return {
+                "status": "UNAVAILABLE",
+                "message": "Volume Profile unavailable."
+            }
+
+        prices = sorted(profile.keys())
+
+        poc = max(
+            prices,
+            key=lambda price: profile[price]
+        )
+
+        # Build contiguous 70% Value Area around POC.
+        target_volume = (
+            total_volume * value_area_percent / 100
+        )
+
+        poc_index = prices.index(poc)
+        left = poc_index
+        right = poc_index
+
+        accumulated = profile[poc]
+
+        while accumulated < target_volume:
+            left_volume = (
+                profile[prices[left - 1]]
+                if left > 0
+                else -1
+            )
+
+            right_volume = (
+                profile[prices[right + 1]]
+                if right < len(prices) - 1
+                else -1
+            )
+
+            if left_volume < 0 and right_volume < 0:
+                break
+
+            if right_volume > left_volume:
+                right += 1
+                accumulated += profile[prices[right]]
+            else:
+                left -= 1
+                accumulated += profile[prices[left]]
+
+        val = prices[left]
+        vah = prices[right] + bin_size
+
+        return {
+            "status": "SUCCESS",
+            "session_date": latest_date.isoformat(),
+            "timeframe": "INTRADAY_SESSION",
+            "candle_count": len(session),
+
+            "vwap": round(vwap, 2),
+            "last_close": round(last_close, 2),
+            "vwap_position": vwap_position,
+
+            "volume_profile": {
+                "poc": round(poc + bin_size / 2, 2),
+                "vah": round(vah, 2),
+                "val": round(val, 2),
+                "value_area_percent": value_area_percent,
+                "bin_size": bin_size,
+                "total_volume": total_volume,
+                "method": "Candle typical-price approximation"
+            },
+
+            "note": (
+                "VWAP and Volume Profile are calculated "
+                "from available candles for the latest session. "
+                "Volume Profile is approximate, not tick-level."
+            )
+        }
+
+    except Exception as error:
+        return {
+            "status": "UNAVAILABLE",
+            "message": str(error)
+        }
