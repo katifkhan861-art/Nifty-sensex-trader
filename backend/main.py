@@ -598,7 +598,7 @@ def analyze_timeframe(symbol, timeframe):
     }
 
 
-# =========================================================
+
 # PARTICIPANT POSITION SUMMARY
 # =========================================================
 
@@ -609,11 +609,7 @@ def build_participant_summary(participant_data):
             "note": "Participant data unavailable.",
         }
 
-    status_value = participant_data.get(
-        "status",
-        "UNAVAILABLE",
-    )
-
+    status_value = participant_data.get("status", "UNAVAILABLE")
     rows = participant_data.get("data", []) or []
 
     if status_value != "CONNECTED" or not rows:
@@ -627,14 +623,44 @@ def build_participant_summary(participant_data):
     participants = {}
 
     for row in rows:
-        name = str(
-            row.get("participant", "")
-        ).upper().strip()
+        name = str(row.get("participant", "")).upper().strip()
 
         if name not in ["FII", "DII", "PRO", "CLIENT"]:
             continue
 
+        long_value = safe_number(row.get("future_index_long"))
+        short_value = safe_number(row.get("future_index_short"))
+
+        total = (
+            long_value + short_value
+            if long_value is not None and short_value is not None
+            else None
+        )
+
+        long_percent = (
+            round(long_value / total * 100, 2)
+            if total and long_value is not None
+            else None
+        )
+
+        short_percent = (
+            round(short_value / total * 100, 2)
+            if total and short_value is not None
+            else None
+        )
+
+        long_short_ratio = (
+            round(long_value / short_value, 2)
+            if short_value and long_value is not None
+            else None
+        )
+
         participants[name] = {
+            "future_index_long": long_value,
+            "future_index_short": short_value,
+            "long_percent": long_percent,
+            "short_percent": short_percent,
+            "long_short_ratio": long_short_ratio,
             "net_index_futures": safe_number(
                 row.get("net_index_futures")
             ),
@@ -670,10 +696,7 @@ def build_participant_summary(participant_data):
     return {
         "status": "CONNECTED",
         "date": participant_data.get("date"),
-        "unit": participant_data.get(
-            "unit",
-            "contracts",
-        ),
+        "unit": participant_data.get("unit", "contracts"),
         "participants": participants,
         "interpretation": {
             "fii_index_futures": get_position(fii_net),
@@ -689,6 +712,7 @@ def build_participant_summary(participant_data):
             "SENSEX-only positions."
         ),
     }
+
 
 
 # =========================================================
