@@ -17,11 +17,12 @@ from zoneinfo import ZoneInfo
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
-
 from market_data import (
     get_market_status,
     get_market_quote,
     get_historical_candles,
+    calculate_vwap_volume_profile,
+)
 )
 from indicators import calculate_indicators
 from signals import generate_signal
@@ -1663,3 +1664,78 @@ def live_option_ws():
             "trading_signal_allowed": False,
             "message": str(error),
         }
+# =========================================================
+# VWAP AND VOLUME PROFILE API
+# =========================================================
+
+@app.get("/api/market/vwap-volume-profile")
+def vwap_volume_profile_api(
+    symbol: str = "NIFTY",
+    timeframe: str = "15m",
+    bin_size: float = 10,
+):
+    symbol = normalize_symbol(symbol)
+    timeframe = validate_timeframe(timeframe)
+
+    if timeframe not in ["15m", "1h"]:
+        raise HTTPException(
+            status_code=400,
+            detail="VWAP ke liye 15m ya 1h timeframe use karein.",
+        )
+
+    if bin_size <= 0:
+        raise HTTPException(
+            status_code=400,
+            detail="bin_size zero se bada hona chahiye.",
+        )
+
+    try:
+        candles = get_historical_candles(
+            symbol,
+            timeframe,
+        )
+
+        if not candles:
+            return {
+                "status": "UNAVAILABLE",
+                "symbol": symbol,
+                "timeframe": timeframe,
+                "trading_signal_allowed": False,
+                "message": "Historical candle data unavailable.",
+            }
+
+        closed_candles = get_closed_candles(
+            candles,
+            timeframe,
+        )
+
+        result = calculate_vwap_volume_profile(
+            closed_candles,
+            value_area_percent=70,
+            bin_size=bin_size,
+        )
+
+        return {
+            **result,
+            "symbol": symbol,
+            "timeframe": timeframe,
+            "trading_signal_allowed": False,
+            "updated_at": now_ist().isoformat(),
+            "note": (
+                "Volume Profile candle-based approximation hai, "
+                "tick-level exchange data nahi. Is result ko "
+                "akela trading signal na samjhein."
+            ),
+        }
+
+    except HTTPException:
+        raise
+
+    except Exception as error:
+        raise HTTPException(
+            status_code=502,
+            detail=(
+                "VWAP/Volume Profile calculation failed: "
+                + str(error)
+            ),
+        )
