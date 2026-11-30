@@ -1,232 +1,377 @@
 
 import requests
-from datetime import datetime, timedelta
+import threading
+
+from datetime import datetime
 from zoneinfo import ZoneInfo
+
+from SmartApi.smartWebSocketV2 import SmartWebSocketV2
+
 
 IST = ZoneInfo("Asia/Kolkata")
 
-NSE_HOME = "https://www.nseindia.com"
-NSE_OPTION_CHAIN = (
-    "https://www.nseindia.com/api/option-chain-indices"
+MASTER_URL = (
+    "https://margincalculator.angelbroking.com/"
+    "OpenAPI_File/files/OpenAPIScripMaster.json"
 )
 
-HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-        "AppleWebKit/537.36 Chrome/120.0.0.0 "
-        "Safari/537.36"
-    ),
-    "Accept": "application/json, text/plain, */*",
-    "Accept-Language": "en-US,en;q=0.9",
-    "Referer": "https://www.nseindia.com/option-chain",
-}
+_option_quotes = {}
+_quote_lock = threading.Lock()
+
+_option_ws = None
+_ws_thread = None
+_ws_started = False
+_ws_status = "NOT_STARTED"
 
 
-def to_number(value):
+def now_ist():
+    return datetime.now(IST)
+
+
+def get_nifty_option_contracts(
+    spot,
+    expiry=None,
+    strike_count=10,
+):
     try:
-        if value is None:
-            return 0.0
-        return float(value)
-    except (TypeError, ValueError):
-        return 0.0
+        spot = float(spot)
+        strike_count = int(strike_count)
 
+        if spot <= 0 or strike_count < 1:
+            raise ValueError("Invalid spot or strike count")
 
-def calculate_max_pain(chain):
-    strikes = sorted(chain.keys())
-
-    if not strikes:
-        return None
-
-    minimum_loss = None
-    max_pain = None
-
-    for settlement in strikes:
-        total_loss = 0.0
-
-        for strike, data in chain.items():
-            call_oi = data["CE"]["oi"]
-            put_oi = data["PE"]["oi"]
-
-            call_loss = max(settlement - strike, 0) * call_oi
-            put_loss = max(strike - settlement, 0) * put_oi
-
-            total_loss += call_loss + put_loss
-
-        if minimum_loss is None or total_loss < minimum_loss:
-            minimum_loss = total_loss
-            max_pain = settlement
-
-    return max_pain
-
-
-def get_option_chain(symbol="NIFTY", expiry=None):
-    symbol = str(symbol).upper().strip()
-
-    if symbol != "NIFTY":
-        return {
-            "status": "UNSUPPORTED",
-            "message": "Abhi sirf NIFTY Option Chain supported hai.",
-            "live": False,
-        }
-
-    session = requests.Session()
-    session.headers.update(HEADERS)
-
-    try:
-        # NSE homepage se session cookies lena
-        home = session.get(
-            NSE_HOME,
-            timeout=15
-        )
-        home.raise_for_status()
-
-        # Option Chain data lena
-        response = session.get(
-            NSE_OPTION_CHAIN,
-            params={"symbol": symbol},
-            timeout=20
+        response = requests.get(
+            MASTER_URL,
+            timeout=40,
+            headers={
+                "User-Agent": "Mozilla/5.0",
+                "Accept": "application/json",
+            },
         )
         response.raise_for_status()
 
-        result = response.json()
+        instruments = response.json()
+        today = now_ist().date()
 
-        records = result.get("records", {})
-        raw_data = records.get("data", [])
-        expiry_dates = records.get("expiryDates", [])
+        expiry_map = {}
 
-        if not raw_data or not expiry_dates:
-            raise ValueError("NSE ne Option Chain data nahi diya.")
+        for item in instruments:
+            if (
+                item.get("exch_seg") != "NFO"
+                or item.get("name") != "NIFTY"
+                or item.get("instrumenttype") != "OPTIDX"
+            ):
+                continue
 
-        # Expiry select karna
+            expiry_text = item.get("expiry", "")
+
+            try:
+                expiry_date = datetime.strptime(
+                    expiry_text,
+                    "%d%b%Y",
+                ).date()
+            except (ValueError, TypeError):
+                continue
+
+            if expiry_date >= today:
+                expiry_map[expiry_date] = expiry_text
+
+        if not expiry_map:
+            raise ValueError("No valid NIFTY expiry found")
+
+        available = sorted(expiry_map.keys())
+
         if expiry:
-            if expiry not in expiry_dates:
+            selected_date = datetime.strptime(
+                expiry,
+                "%d%b%Y",
+            ).date()
+
+            if selected_date not in expiry_map:
                 return {
                     "status": "INVALID_EXPIRY",
-                    "available_expiries": expiry_dates,
+                    "available_expiries": [
+                        expiry_map[d] for d in available
+                    ],
                     "live": False,
+                    "trading_signal_allowed": False,
                 }
-            selected_expiry = expiry
         else:
-            selected_expiry = expiry_dates[0]
+            selected_date = available[0]
 
-        chain = {}
+        selected_expiry = expiry_map[selected_date]
 
-        for item in raw_data:
-            if item.get("expiryDate") != selected_expiry:
+        contracts = []
+
+        for item in instruments:
+            if (
+                item.get("exch_seg") != "NFO"
+                or item.get("name") != "NIFTY"
+                or item.get("instrumenttype") != "OPTIDX"
+                or item.get("expiry") != selected_expiry
+            ):
                 continue
 
-            strike = to_number(item.get("strikePrice"))
-
-            if strike <= 0:
-                continue
-
-            ce = item.get("CE", {})
-            pe = item.get("PE", {})
-
-            chain[strike] = {
-                "CE": {
-                    "oi": to_number(ce.get("openInterest")),
-                    "change_oi": to_number(
-                        ce.get("changeinOpenInterest")
-                    ),
-                    "volume": to_number(
-                        ce.get("totalTradedVolume")
-                    ),
-                    "iv": to_number(
-                        ce.get("impliedVolatility")
-                    ),
-                    "ltp": to_number(ce.get("lastPrice")),
-                },
-                "PE": {
-                    "oi": to_number(pe.get("openInterest")),
-                    "change_oi": to_number(
-                        pe.get("changeinOpenInterest")
-                    ),
-                    "volume": to_number(
-                        pe.get("totalTradedVolume")
-                    ),
-                    "iv": to_number(
-                        pe.get("impliedVolatility")
-                    ),
-                    "ltp": to_number(pe.get("lastPrice")),
-                },
-            }
-
-        if not chain:
-            raise ValueError("Selected expiry ka data nahi mila.")
-
-        total_ce_oi = sum(
-            row["CE"]["oi"] for row in chain.values()
-        )
-        total_pe_oi = sum(
-            row["PE"]["oi"] for row in chain.values()
-        )
-
-        pcr = (
-            total_pe_oi / total_ce_oi
-            if total_ce_oi > 0
-            else None
-        )
-
-        max_pain = calculate_max_pain(chain)
-
-        source_time = records.get("timestamp")
-        source_datetime = None
-        is_fresh = False
-
-        if source_time:
             try:
-                source_datetime = datetime.strptime(
-                    source_time,
-                    "%d-%b-%Y %H:%M:%S"
-                ).replace(tzinfo=IST)
+                strike = float(item["strike"]) / 100
+                lot_size = int(item.get("lotsize", 0))
+            except (ValueError, TypeError, KeyError):
+                continue
 
-                age = (
-                    datetime.now(IST) - source_datetime
-                ).total_seconds()
+            option_type = item.get("symbol", "")[-2:]
 
-                is_fresh = 0 <= age <= 900
+            if option_type not in ("CE", "PE"):
+                continue
 
-            except (ValueError, TypeError):
-                is_fresh = False
+            contracts.append({
+                "token": str(item["token"]),
+                "symbol": item["symbol"],
+                "strike": strike,
+                "option_type": option_type,
+                "expiry": selected_expiry,
+                "lot_size": lot_size,
+            })
+
+        strikes = sorted({
+            contract["strike"]
+            for contract in contracts
+        })
+
+        if not strikes:
+            raise ValueError("No option strikes found")
+
+        atm_index = min(
+            range(len(strikes)),
+            key=lambda index: abs(strikes[index] - spot),
+        )
+
+        start = max(0, atm_index - strike_count)
+        end = min(
+            len(strikes),
+            atm_index + strike_count + 1,
+        )
+
+        selected_strikes = set(strikes[start:end])
+
+        selected_contracts = [
+            contract
+            for contract in contracts
+            if contract["strike"] in selected_strikes
+        ]
+
+        if not selected_contracts:
+            raise ValueError("No matching contracts found")
+
+        tokens = list(dict.fromkeys(
+            contract["token"]
+            for contract in selected_contracts
+        ))
 
         return {
             "status": "SUCCESS",
-            "symbol": symbol,
+            "symbol": "NIFTY",
             "expiry": selected_expiry,
-            "source": "NSE",
-            "source_timestamp": source_time,
-            "fetched_at": datetime.now(IST).isoformat(),
-            "live": is_fresh,
-            "freshness": (
-                "FRESH" if is_fresh else "STALE_OR_UNVERIFIED"
-            ),
-            "underlying_value": to_number(
-                records.get("underlyingValue")
-            ),
-            "total_ce_oi": total_ce_oi,
-            "total_pe_oi": total_pe_oi,
-            "pcr": pcr,
-            "max_pain": max_pain,
-            "strikes": chain,
-            "available_expiries": expiry_dates,
-            "message": (
-                "Data received. Live status depends on "
-                "NSE source timestamp."
-            ),
+            "spot": spot,
+            "atm_strike": strikes[atm_index],
+            "strike_count": len(selected_strikes),
+            "contract_count": len(selected_contracts),
+            "contracts": selected_contracts,
+            "websocket_subscription": {
+                "mode": 3,
+                "tokenList": [{
+                    "exchangeType": 2,
+                    "tokens": tokens,
+                }],
+            },
+            "source": "Angel One Instrument Master",
+            "live": False,
+            "trading_signal_allowed": False,
         }
 
     except Exception as error:
         return {
             "status": "UNAVAILABLE",
-            "symbol": symbol,
             "live": False,
+            "trading_signal_allowed": False,
             "message": str(error),
-            "note": (
-                "NSE data unavailable. Do not use this "
-                "response for trading signals."
-            ),
         }
 
-    finally:
-        session.close()
+
+def start_nifty_option_websocket(
+    smart_api,
+    contracts_result,
+):
+    global _option_ws
+    global _ws_thread
+    global _ws_started
+    global _ws_status
+
+    if _ws_started:
+        return {
+            "status": _ws_status,
+            "message": "Option WebSocket already started.",
+        }
+
+    if contracts_result.get("status") != "SUCCESS":
+        return {
+            "status": "ERROR",
+            "message": "Valid option contracts are required.",
+        }
+
+    jwt_token = getattr(smart_api, "jwt_token", None)
+    feed_token = getattr(smart_api, "feed_token", None)
+    api_key = getattr(smart_api, "api_key", None)
+    client_code = getattr(smart_api, "client_code", None)
+
+    if not all([
+        jwt_token,
+        feed_token,
+        api_key,
+        client_code,
+    ]):
+        return {
+            "status": "ERROR",
+            "message": "Angel One session details unavailable.",
+        }
+
+    try:
+        _option_ws = SmartWebSocketV2(
+            jwt_token,
+            api_key,
+            client_code,
+            feed_token,
+        )
+
+        subscription = contracts_result[
+            "websocket_subscription"
+        ]
+
+        with _quote_lock:
+            _option_quotes.clear()
+
+        def on_open(wsapp):
+            global _ws_status
+
+            try:
+                _option_ws.subscribe(
+                    "nifty-options",
+                    subscription["mode"],
+                    subscription["tokenList"],
+                )
+                _ws_status = "CONNECTED_SUBSCRIBED"
+
+            except Exception:
+                _ws_status = "SUBSCRIPTION_ERROR"
+
+        def on_data(wsapp, message):
+            global _ws_status
+
+            if not isinstance(message, dict):
+                return
+
+            token = str(message.get("token", ""))
+
+            if not token:
+                return
+
+            try:
+                raw_ltp = int(
+                    message.get("last_traded_price", 0)
+                )
+                open_interest = int(
+                    message.get("open_interest", 0)
+                )
+                volume = int(
+                    message.get("volume_trade_for_the_day", 0)
+                )
+                exchange_timestamp = int(
+                    message.get("exchange_timestamp", 0)
+                )
+
+                if raw_ltp <= 0 or open_interest < 0 or volume < 0:
+                    return
+
+                # Angel One WebSocket LTP is in paise.
+                ltp_rupees = raw_ltp / 100.0
+
+                quote = {
+                    "token": token,
+                    "ltp": ltp_rupees,
+                    "open_interest": open_interest,
+                    "volume": volume,
+
+                    # Do not use the corrupted/unverified feed field.
+                    "oi_change": None,
+                    "oi_change_percent": None,
+                    "oi_change_status": "UNAVAILABLE_UNVERIFIED",
+
+                    "exchange_timestamp": exchange_timestamp,
+                    "received_at": now_ist().isoformat(),
+                }
+
+                with _quote_lock:
+                    _option_quotes[token] = quote
+
+                _ws_status = "RECEIVING_DATA"
+
+            except (TypeError, ValueError, OverflowError):
+                return
+
+        def on_error(wsapp, error):
+            global _ws_status
+            global _ws_started
+
+            _ws_status = "ERROR"
+            _ws_started = False
+
+        def on_close(wsapp):
+            global _ws_status
+            global _ws_started
+
+            _ws_status = "CLOSED"
+            _ws_started = False
+
+        _option_ws.on_open = on_open
+        _option_ws.on_data = on_data
+        _option_ws.on_error = on_error
+        _option_ws.on_close = on_close
+
+        _ws_status = "CONNECTING"
+        _ws_started = True
+
+        _ws_thread = threading.Thread(
+            target=_option_ws.connect,
+            daemon=True,
+        )
+        _ws_thread.start()
+
+        return {
+            "status": "CONNECTING",
+            "message": "Option WebSocket connection started.",
+        }
+
+    except Exception as error:
+        _ws_status = "ERROR"
+        _ws_started = False
+
+        return {
+            "status": "ERROR",
+            "message": str(error),
+        }
+
+
+def get_live_option_quotes():
+    with _quote_lock:
+        quotes = list(_option_quotes.values())
+
+    return {
+        "status": _ws_status,
+        "updated_at": now_ist().isoformat(),
+        "quote_count": len(quotes),
+        "quotes": quotes,
+        "live": (
+            _ws_status == "RECEIVING_DATA"
+            and len(quotes) > 0
+        ),
+        "trading_signal_allowed": False,
+    }
