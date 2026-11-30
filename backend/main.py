@@ -1349,7 +1349,18 @@ def market_alerts(
 @app.get("/api/market/institutional")
 def institutional_api():
     try:
-        return get_institutional_data()
+        raw_data = get_institutional_data() or {}
+
+        summary = get_institutional_summary("NIFTY")
+
+        return {
+            **raw_data,
+            "institutional_summary": summary,
+            "participant_summary": summary.get(
+                "participant_summary",
+                {},
+            ),
+        }
 
     except Exception as error:
         raise HTTPException(
@@ -1359,6 +1370,7 @@ def institutional_api():
                 + str(error)
             ),
         )
+
 
 
 # =========================================================
