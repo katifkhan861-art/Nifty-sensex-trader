@@ -1,4 +1,4 @@
-from option_chain import get_option_chain
+from angel_option_chain import get_nifty_option_contractsfrom option_chain import get_option_chain
 import os
 import math
 import re
@@ -1529,5 +1529,25 @@ def option_chain_api(
     result["trading_signal_allowed"] = bool(
         result.get("live", False)
     )
+
+    return result
+# =========================================================
+# ANGEL ONE NIFTY OPTION CONTRACTS API
+# =========================================================
+
+@app.get("/api/market/option-contracts")
+def option_contracts_api(
+    spot: float,
+    expiry: str = None,
+    strike_count: int = 10,
+):
+    result = get_nifty_option_contracts(
+        spot=spot,
+        expiry=expiry,
+        strike_count=strike_count,
+    )
+
+    if result.get("status") != "SUCCESS":
+        result["trading_signal_allowed"] = False
 
     return result
