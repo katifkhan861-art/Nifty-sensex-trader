@@ -68,7 +68,6 @@ FRONTEND_FILE = (
 def now_ist():
     return datetime.now(IST)
 
-
 def safe_number(value):
     try:
         if value is None:
@@ -1773,4 +1772,34 @@ def nifty_futures_contract_api(expiry: str = None):
         **result,
         "updated_at": now_ist().isoformat(),
         "trading_signal_allowed": False,
+    }
+# =========================================================
+# NIFTY FUTURES CANDLE VOLUME TEST
+# =========================================================
+
+@app.get("/api/market/futures-volume-test")
+def futures_volume_test(timeframe: str = "15m"):
+
+    if timeframe not in ["15m", "1h", "1d"]:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid timeframe"
+        )
+
+    result = get_nifty_futures_candles(timeframe)
+
+    candles = result.get("candles", [])
+
+    return {
+        "status": result.get("status"),
+        "symbol": result.get("symbol"),
+        "token": result.get("token"),
+        "expiry": result.get("expiry"),
+        "timeframe": timeframe,
+        "candle_count": len(candles),
+        "last_10_candles": candles[-10:],
+        "total_volume": result.get("total_volume", 0),
+        "live": False,
+        "trading_signal_allowed": False,
+        "updated_at": now_ist().isoformat(),
     }
