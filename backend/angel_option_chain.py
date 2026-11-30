@@ -522,3 +522,97 @@ def get_live_option_quotes(max_age_seconds=180):
             "signals remain disabled until independently verified."
         ),
     }
+def get_nifty_futures_contract(expiry=None):
+    """
+    Angel One Instrument Master se nearest
+    NIFTY Futures contract find karta hai.
+    """
+
+    try:
+        response = requests.get(
+            MASTER_URL,
+            timeout=40,
+            headers={
+                "User-Agent": "Mozilla/5.0",
+                "Accept": "application/json",
+            },
+        )
+        response.raise_for_status()
+
+        instruments = response.json()
+        today = now_ist().date()
+
+        futures = []
+
+        for item in instruments:
+            if (
+                item.get("exch_seg") != "NFO"
+                or item.get("name") != "NIFTY"
+                or item.get("instrumenttype") != "FUTIDX"
+            ):
+                continue
+
+            expiry_text = item.get("expiry", "")
+
+            try:
+                expiry_date = datetime.strptime(
+                    expiry_text,
+                    "%d%b%Y",
+                ).date()
+            except (ValueError, TypeError):
+                continue
+
+            if expiry_date < today:
+                continue
+
+            futures.append({
+                "token": str(item.get("token", "")),
+                "symbol": item.get("symbol"),
+                "name": item.get("name"),
+                "exchange": item.get("exch_seg"),
+                "expiry": expiry_text,
+                "expiry_date": expiry_date,
+                "lot_size": int(item.get("lotsize", 0)),
+            })
+
+        if expiry:
+            futures = [
+                item for item in futures
+                if item["expiry"] == expiry
+            ]
+
+        if not futures:
+            return {
+                "status": "UNAVAILABLE",
+                "message": "NIFTY Futures contract not found.",
+                "live": False,
+                "trading_signal_allowed": False,
+            }
+
+        futures.sort(
+            key=lambda item: item["expiry_date"]
+        )
+
+        selected = futures[0]
+
+        return {
+            "status": "SUCCESS",
+            "symbol": "NIFTY",
+            "instrument_type": "FUTIDX",
+            "token": selected["token"],
+            "tradingsymbol": selected["symbol"],
+            "exchange": selected["exchange"],
+            "expiry": selected["expiry"],
+            "lot_size": selected["lot_size"],
+            "source": "Angel One Instrument Master",
+            "live": False,
+            "trading_signal_allowed": False,
+        }
+
+    except Exception as error:
+        return {
+            "status": "UNAVAILABLE",
+            "message": str(error),
+            "live": False,
+            "trading_signal_allowed": False,
+        }
