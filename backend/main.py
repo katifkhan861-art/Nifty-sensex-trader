@@ -1665,7 +1665,7 @@ def live_option_ws():
             "message": str(error),
         }
 # =========================================================
-# VWAP AND VOLUME PROFILE API
+# VWAP AND VOLUME PROFILE API - NIFTY FUTURES
 # =========================================================
 
 @app.get("/api/market/vwap-volume-profile")
@@ -1676,6 +1676,15 @@ def vwap_volume_profile_api(
 ):
     symbol = normalize_symbol(symbol)
     timeframe = validate_timeframe(timeframe)
+
+    if symbol != "NIFTY":
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Abhi VWAP/Volume Profile sirf "
+                "NIFTY Futures ke liye available hai."
+            ),
+        )
 
     if timeframe not in ["15m", "1h"]:
         raise HTTPException(
@@ -1690,24 +1699,50 @@ def vwap_volume_profile_api(
         )
 
     try:
-        candles = get_historical_candles(
-            symbol,
-            timeframe,
-        )
+        futures_result = get_nifty_futures_candles(timeframe)
+
+        if futures_result.get("status") != "SUCCESS":
+            return {
+                "status": "UNAVAILABLE",
+                "symbol": "NIFTY",
+                "timeframe": timeframe,
+                "data_source": "NIFTY FUTURES",
+                "trading_signal_allowed": False,
+                "live": False,
+                "message": futures_result.get(
+                    "message",
+                    "NIFTY Futures data unavailable.",
+                ),
+            }
+
+        candles = futures_result.get("candles", [])
 
         if not candles:
             return {
                 "status": "UNAVAILABLE",
-                "symbol": symbol,
+                "symbol": "NIFTY",
                 "timeframe": timeframe,
+                "data_source": "NIFTY FUTURES",
                 "trading_signal_allowed": False,
-                "message": "Historical candle data unavailable.",
+                "live": False,
+                "message": "NIFTY Futures candles unavailable.",
             }
 
         closed_candles = get_closed_candles(
             candles,
             timeframe,
         )
+
+        if not closed_candles:
+            return {
+                "status": "UNAVAILABLE",
+                "symbol": "NIFTY",
+                "timeframe": timeframe,
+                "data_source": "NIFTY FUTURES",
+                "trading_signal_allowed": False,
+                "live": False,
+                "message": "No completed Futures candles available.",
+            }
 
         result = calculate_vwap_volume_profile(
             closed_candles,
@@ -1717,14 +1752,23 @@ def vwap_volume_profile_api(
 
         return {
             **result,
-            "symbol": symbol,
+            "symbol": "NIFTY",
+            "underlying_symbol": "NIFTY",
+            "futures_symbol": futures_result.get("symbol"),
+            "futures_token": futures_result.get("token"),
+            "futures_expiry": futures_result.get("expiry"),
             "timeframe": timeframe,
+            "data_source": "NIFTY FUTURES",
+            "candle_count": len(closed_candles),
+            "live": False,
             "trading_signal_allowed": False,
             "updated_at": now_ist().isoformat(),
             "note": (
+                "VWAP aur Volume Profile NIFTY Futures "
+                "ke traded volume se calculate kiye gaye hain. "
                 "Volume Profile candle-based approximation hai, "
-                "tick-level exchange data nahi. Is result ko "
-                "akela trading signal na samjhein."
+                "tick-level exchange data nahi. "
+                "Is result ko akela trading signal na samjhein."
             ),
         }
 
@@ -1739,26 +1783,6 @@ def vwap_volume_profile_api(
                 + str(error)
             ),
         )
-@app.get("/api/market/candle-volume-test")
-def candle_volume_test(symbol: str = "NIFTY", timeframe: str = "15m"):
-    candles = get_historical_candles(symbol, timeframe)
-
-    return {
-        "symbol": symbol,
-        "timeframe": timeframe,
-        "candle_count": len(candles),
-        "last_10_candles": [
-            {
-                "time": c.get("time"),
-                "close": c.get("close"),
-                "volume": c.get("volume")
-            }
-            for c in candles[-10:]
-        ],
-        "total_volume": sum(
-            c.get("volume", 0) for c in candles
-        )
-    }
 # =========================================================
 # NIFTY FUTURES CONTRACT API
 # =========================================================
