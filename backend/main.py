@@ -1864,3 +1864,30 @@ def futures_volume_test(timeframe: str = "15m"):
         "trading_signal_allowed": False,
         "updated_at": now_ist().isoformat(),
     }
+# =========================================================
+# NIFTY OPTION IV AND GREEKS API
+# =========================================================
+
+@app.get("/api/market/option-greeks")
+def option_greeks_api(expiry: str):
+    try:
+        smart_api = connect_angel()
+
+        result = get_nifty_option_greeks(
+            smart_api,
+            expiry,
+        )
+
+        result["trading_signal_allowed"] = False
+
+        return result
+
+    except Exception as error:
+        return {
+            "status": "ERROR",
+            "symbol": "NIFTY",
+            "expiry": expiry,
+            "live": False,
+            "trading_signal_allowed": False,
+            "message": str(error),
+        }
