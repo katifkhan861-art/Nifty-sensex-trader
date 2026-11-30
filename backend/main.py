@@ -1,4 +1,4 @@
-
+from option_chain import get_option_chain
 import os
 import math
 import re
@@ -1503,3 +1503,31 @@ Write the answer in Hindi.
             "ai_error": str(error),
             "updated_at": now_ist().isoformat(),
         }
+# =========================================================
+# NIFTY OPTION CHAIN API
+# =========================================================
+
+@app.get("/api/market/option-chain")
+def option_chain_api(
+    symbol: str = "NIFTY",
+    expiry: str = None,
+):
+    symbol = symbol.upper().strip()
+
+    if symbol != "NIFTY":
+        raise HTTPException(
+            status_code=400,
+            detail="Currently only NIFTY Option Chain is supported.",
+        )
+
+    result = get_option_chain(symbol, expiry)
+
+    if result.get("status") != "SUCCESS":
+        result["trading_signal_allowed"] = False
+        return result
+
+    result["trading_signal_allowed"] = bool(
+        result.get("live", False)
+    )
+
+    return result
