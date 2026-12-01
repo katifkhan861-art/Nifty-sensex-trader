@@ -3,15 +3,13 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#0b1220">
 <title>NIFTY × SENSEX Trading Desk</title>
-
 <style>
 *{box-sizing:border-box}
 body{margin:0;background:#0b1220;color:#e5edf8;font:15px Arial,sans-serif;padding:16px;max-width:980px;margin:auto}
 header,.row{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}
-h1{font-size:24px}
-h1 span{color:#38bdf8}
-h2,h3{margin-top:8px}
+h1{font-size:24px}h1 span{color:#38bdf8}h2,h3{margin-top:8px}
 .muted,small{color:#9aabc1}
 .pill{font-size:12px;padding:6px 10px;border-radius:20px;background:#263750}
 .notice,.card{background:#172235;border:1px solid #29384e;border-radius:14px;padding:16px;margin:14px 0}
@@ -20,13 +18,10 @@ h2,h3{margin-top:8px}
 .price{font-size:28px;font-weight:bold;margin:12px 0}
 .tabs{display:flex;gap:8px;flex-wrap:wrap}
 button{background:#263750;color:white;border:0;padding:11px 14px;border-radius:9px;cursor:pointer}
-button.active{background:#0284c7}
-button:disabled{opacity:.5;cursor:wait}
+button.active{background:#0284c7}button:disabled{opacity:.5;cursor:wait}
 .metrics{display:grid;grid-template-columns:repeat(2,1fr);gap:15px}
 .value{font-weight:bold;font-size:19px;margin-top:6px;overflow-wrap:anywhere}
-.good{color:#4ade80}
-.bad{color:#f87171}
-.warn{color:#fbbf24}
+.good{color:#4ade80}.bad{color:#f87171}.warn{color:#fbbf24}
 .ai-box{background:#101b2d;border:1px solid #344963;border-radius:10px;padding:14px;margin-top:12px}
 .ai-text{white-space:pre-wrap;line-height:1.7;overflow-wrap:anywhere}
 .confirmation{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin:12px 0}
@@ -38,441 +33,186 @@ button:disabled{opacity:.5;cursor:wait}
 .fii-number{font-size:23px;font-weight:bold;margin-top:9px;overflow-wrap:anywhere}
 .fii-label{color:#9aabc1;font-size:13px}
 footer{text-align:center;color:#8ea0b8;font-size:12px;margin:28px 0}
-
-input,select{
-width:100%;
-padding:12px;
-margin-top:7px;
-border:1px solid #40536d;
-border-radius:9px;
-background:#101b2d;
-color:#fff;
-font-size:15px;
-}
-
-.field{margin:10px 0}
-.field label{color:#9aabc1;font-size:13px}
-.alert-box{
-background:#101b2d;
-border:1px solid #344963;
-border-radius:10px;
-padding:13px;
-margin-top:12px;
-line-height:1.6;
-overflow-wrap:anywhere;
-}
-.alert-item{
-padding:12px;
-border-radius:9px;
-background:#263750;
-margin:9px 0;
-border-left:4px solid #38bdf8;
-}
-.alert-item.warning{border-left-color:#f87171}
-.alert-item.mood{border-left-color:#fbbf24}
-.alert-item.success{border-left-color:#4ade80}
-
-@media(max-width:520px){
-body{padding:10px}
-.grid,.fii-grid{grid-template-columns:1fr}
-.price{font-size:24px}
-.confirmation{grid-template-columns:1fr}
-}
+input,select{width:100%;padding:12px;margin-top:7px;border:1px solid #40536d;border-radius:9px;background:#101b2d;color:#fff;font-size:15px}
+.field{margin:10px 0}.field label{color:#9aabc1;font-size:13px}
+.alert-box{background:#101b2d;border:1px solid #344963;border-radius:10px;padding:13px;margin-top:12px;line-height:1.6;overflow-wrap:anywhere}
+.alert-item{padding:12px;border-radius:9px;background:#263750;margin:9px 0;border-left:4px solid #38bdf8}
+.alert-item.warning{border-left-color:#f87171}.alert-item.mood{border-left-color:#fbbf24}.alert-item.success{border-left-color:#4ade80}
+@media(max-width:520px){body{padding:10px}.grid,.fii-grid{grid-template-columns:1fr}.price{font-size:24px}.confirmation{grid-template-columns:1fr}}
 </style>
 </head>
-
 <body>
-
 <header>
 <h1>NIFTY <span>×</span> SENSEX</h1>
 <div id="status" class="pill">जाँच हो रही है…</div>
 </header>
 
-<div class="notice" id="notice">
-Live डेटा के लिए Angel One API credentials Render में जोड़ना जरूरी है।
-</div>
+<div class="notice" id="notice">Live डेटा के लिए Angel One API credentials Render में जोड़ना जरूरी है।</div>
 
 <div class="grid">
-
-<section class="card">
-<small>NIFTY 50</small>
-<div class="price" id="nifty">—</div>
-<div class="muted" id="niftyMode">डेटा उपलब्ध नहीं</div>
-</section>
-
-<section class="card">
-<small>SENSEX</small>
-<div class="price" id="sensex">—</div>
-<div class="muted" id="sensexMode">डेटा उपलब्ध नहीं</div>
-</section>
-
+<section class="card"><small>NIFTY 50</small><div class="price" id="nifty">—</div><div class="muted" id="niftyMode">डेटा उपलब्ध नहीं</div></section>
+<section class="card"><small>SENSEX</small><div class="price" id="sensex">—</div><div class="muted" id="sensexMode">डेटा उपलब्ध नहीं</div></section>
 </div>
 
 <section class="card">
-
-<div class="row">
-<h2>FII / DII Activity</h2>
-<div class="pill" id="fiiStatus">डेटा जाँच रहा है…</div>
-</div>
-
-<p class="muted">
-संस्थागत निवेशकों की खरीद और बिक्री • Net Value ₹ करोड़ में
-</p>
-
+<div class="row"><h2>FII / DII Activity</h2><div class="pill" id="fiiStatus">डेटा जाँच रहा है…</div></div>
+<p class="muted">संस्थागत निवेशकों की खरीद और बिक्री • Net Value ₹ करोड़ में</p>
 <div class="fii-grid">
-
-<div class="fii-box">
-<div class="fii-label">FII / FPI NET</div>
-<div class="fii-number" id="fiiNet">—</div>
-<div class="muted" id="fiiAction">डेटा उपलब्ध नहीं</div>
+<div class="fii-box"><div class="fii-label">FII / FPI NET</div><div class="fii-number" id="fiiNet">—</div><div class="muted" id="fiiAction">डेटा उपलब्ध नहीं</div></div>
+<div class="fii-box"><div class="fii-label">DII NET</div><div class="fii-number" id="diiNet">—</div><div class="muted" id="diiAction">डेटा उपलब्ध नहीं</div></div>
 </div>
-
-<div class="fii-box">
-<div class="fii-label">DII NET</div>
-<div class="fii-number" id="diiNet">—</div>
-<div class="muted" id="diiAction">डेटा उपलब्ध नहीं</div>
-</div>
-
-</div>
-
 <div class="divider"></div>
-
-<div class="row">
-<div>
-<small>FII / DII BIAS</small>
-<div class="value" id="fiiBias">—</div>
-</div>
-
-<div>
-<small>DATA DATE</small>
-<div class="value" id="fiiDate">—</div>
-</div>
-</div>
-
-<p class="muted" id="fiiMessage">
-FII/DII डेटा AI Analysis से प्राप्त होगा।
-</p>
-
+<div class="row"><div><small>FII / DII BIAS</small><div class="value" id="fiiBias">—</div></div><div><small>DATA DATE</small><div class="value" id="fiiDate">—</div></div></div>
+<p class="muted" id="fiiMessage">FII/DII डेटा AI Analysis से प्राप्त होगा।</p>
 </section>
 
-
 <section class="card">
-
-<div class="row">
-<h2>Market Analysis</h2>
-
-<div class="tabs">
-<button class="active" data-tf="15m">15 MIN</button>
-<button data-tf="1h">1 HOUR</button>
-<button data-tf="1d">DAILY</button>
-</div>
-</div>
-
-<div class="tabs">
-<button class="active" data-symbol="NIFTY">NIFTY</button>
-<button data-symbol="SENSEX">SENSEX</button>
-</div>
-
-<p id="analysisStatus" class="muted">
-API status जाँचा जा रहा है।
-</p>
-
+<div class="row"><h2>Market Analysis</h2><div class="tabs">
+<button class="active" data-tf="15m">15 MIN</button><button data-tf="1h">1 HOUR</button><button data-tf="1d">DAILY</button>
+</div></div>
+<div class="tabs"><button class="active" data-symbol="NIFTY">NIFTY</button><button data-symbol="SENSEX">SENSEX</button></div>
+<p id="analysisStatus" class="muted">API status जाँचा जा रहा है।</p>
 <div class="metrics">
-
-<div>Current Price
-<div class="value" id="price">—</div>
+<div>Current Price<div class="value" id="price">—</div></div>
+<div>Trend / Signal<div class="value" id="signal">—</div></div>
+<div>EMA 20<div class="value" id="ema20">—</div></div>
+<div>EMA 50<div class="value" id="ema50">—</div></div>
+<div>RSI<div class="value" id="rsi">—</div></div>
+<div>Updated<div class="value" id="updated">—</div></div>
+<div>Entry reference<div class="value" id="entry">—</div></div>
+<div>Stop Loss reference<div class="value" id="sl">—</div></div>
+<div>Target reference<div class="value" id="target">—</div></div>
 </div>
-
-<div>Trend / Signal
-<div class="value" id="signal">—</div>
-</div>
-
-<div>EMA 20
-<div class="value" id="ema20">—</div>
-</div>
-
-<div>EMA 50
-<div class="value" id="ema50">—</div>
-</div>
-
-<div>RSI
-<div class="value" id="rsi">—</div>
-</div>
-
-<div>Updated
-<div class="value" id="updated">—</div>
-</div>
-
-<div>Entry reference
-<div class="value" id="entry">—</div>
-</div>
-
-<div>Stop Loss reference
-<div class="value" id="sl">—</div>
-</div>
-
-<div>Target reference
-<div class="value" id="target">—</div>
-</div>
-
-</div>
-
-<p id="reason" class="muted"></p>
-
-<button id="refresh">Refresh Analysis</button>
-
+<p id="reason" class="muted"></p><button id="refresh">Refresh Analysis</button>
 </section>
 
-
 <section class="card">
-
-<div class="row">
-<h2>Market Mood & Exit Alerts</h2>
-<div class="pill" id="alertStatus">जाँच बाकी है</div>
-</div>
-
-<p class="muted">
-Daily + 1 Hour + 15 Minute के Market Mood में बदलाव और इंडेक्स स्तर पर Stop Loss / Target की निगरानी।
-</p>
-
-<div class="alert-box">
-<small>वर्तमान Market Mood</small>
-<div class="value" id="currentMood">—</div>
-<div class="muted" id="currentMoodDetails">अभी जाँच नहीं हुई।</div>
-</div>
-
+<div class="row"><h2>Market Mood & Exit Alerts</h2><div class="pill" id="alertStatus">जाँच बाकी है</div></div>
+<p class="muted">Daily + 1 Hour + 15 Minute के Market Mood में बदलाव और इंडेक्स स्तर पर Stop Loss / Target की निगरानी।</p>
+<div class="alert-box"><small>वर्तमान Market Mood</small><div class="value" id="currentMood">—</div><div class="muted" id="currentMoodDetails">अभी जाँच नहीं हुई।</div></div>
 <div class="divider"></div>
-
 <h3>अपनी Position सेट करें</h3>
-
-<p class="muted">
-अगर कोई Position नहीं है तो NONE रखें। CALL या PUT लेने पर अपने इंडेक्स Entry, Stop Loss और Target भरें।
-</p>
-
-<div class="field">
-<label for="alertSymbol">Index</label>
-<select id="alertSymbol">
-<option value="NIFTY">NIFTY</option>
-<option value="SENSEX">SENSEX</option>
-</select>
-</div>
-
-<div class="field">
-<label for="positionType">Position</label>
-<select id="positionType">
-<option value="NONE">NONE - कोई Position नहीं</option>
-<option value="CALL">CALL</option>
-<option value="PUT">PUT</option>
-</select>
-</div>
-
-<div class="field">
-<label for="positionEntry">Entry Level (Index)</label>
-<input id="positionEntry" type="number" step="any" placeholder="उदाहरण: 25600">
-</div>
-
-<div class="field">
-<label for="positionSL">Stop Loss Level (Index)</label>
-<input id="positionSL" type="number" step="any" placeholder="अपना Stop Loss">
-</div>
-
-<div class="field">
-<label for="positionTarget">Target Level (Index)</label>
-<input id="positionTarget" type="number" step="any" placeholder="अपना Target">
-</div>
-
+<p class="muted">अगर कोई Position नहीं है तो NONE रखें। CALL या PUT लेने पर अपने इंडेक्स Entry, Stop Loss और Target भरें।</p>
+<div class="field"><label for="alertSymbol">Index</label><select id="alertSymbol"><option value="NIFTY">NIFTY</option><option value="SENSEX">SENSEX</option></select></div>
+<div class="field"><label for="positionType">Position</label><select id="positionType"><option value="NONE">NONE - कोई Position नहीं</option><option value="CALL">CALL</option><option value="PUT">PUT</option></select></div>
+<div class="field"><label for="positionEntry">Entry Level (Index)</label><input id="positionEntry" type="number" step="any" placeholder="उदाहरण: 25600"></div>
+<div class="field"><label for="positionSL">Stop Loss Level (Index)</label><input id="positionSL" type="number" step="any" placeholder="अपना Stop Loss"></div>
+<div class="field"><label for="positionTarget">Target Level (Index)</label><input id="positionTarget" type="number" step="any" placeholder="अपना Target"></div>
 <button id="checkAlerts">अभी Alert Check करें</button>
-
-<div class="alert-box">
-<small>Position Status</small>
-<div class="value" id="positionStatus">कोई Position सेट नहीं है</div>
-<div class="muted" id="positionDetails">—</div>
-</div>
-
-<div class="divider"></div>
-
-<h3>Alert History / Messages</h3>
-<div id="alertMessages" class="muted">
-अभी कोई नया Alert नहीं है।
-</div>
-
-<p class="muted" id="alertUpdated">
-Last check: —
-</p>
-
-<p class="muted">
-Automatic Check: हर 60 सेकंड में, जब यह पेज खुला और सक्रिय हो।
-</p>
-
+<div class="alert-box"><small>Position Status</small><div class="value" id="positionStatus">कोई Position सेट नहीं है</div><div class="muted" id="positionDetails">—</div></div>
+<div class="divider"></div><h3>Alert History / Messages</h3>
+<div id="alertMessages" class="muted">अभी कोई नया Alert नहीं है।</div>
+<p class="muted" id="alertUpdated">Last check: —</p>
+<p class="muted">Automatic Check: हर 120 सेकंड में, जब यह पेज खुला और सक्रिय हो।</p>
 </section>
 
-
 <section class="card">
-
-<div class="row">
-<h2>Gemini AI हिंदी सलाह</h2>
-<div class="pill">AI Analysis</div>
-</div>
-
-<p class="muted" id="aiStatus">
-Gemini AI Analysis लोड होने का इंतजार करें।
-</p>
-
+<div class="row"><h2>Gemini AI हिंदी सलाह</h2><div class="pill">AI Analysis</div></div>
+<p class="muted" id="aiStatus">Gemini AI Analysis लोड होने का इंतजार करें।</p>
 <div class="ai-box">
-
-<small>Original Market Signal</small>
-
-<div class="value" id="aiSignal">—</div>
-
-<div class="muted" id="aiDirection">—</div>
-
+<small>Original Market Signal</small><div class="value" id="aiSignal">—</div><div class="muted" id="aiDirection">—</div>
 <div class="confirmation">
-
-<div class="confirm-item">
-<small>DAILY</small>
-<strong id="aiDaily">—</strong>
+<div class="confirm-item"><small>DAILY</small><strong id="aiDaily">—</strong></div>
+<div class="confirm-item"><small>1 HOUR</small><strong id="aiHourly">—</strong></div>
+<div class="confirm-item"><small>15 MINUTE</small><strong id="aiFifteen">—</strong></div>
 </div>
-
-<div class="confirm-item">
-<small>1 HOUR</small>
-<strong id="aiHourly">—</strong>
+<div class="divider"></div><h3>AI की हिंदी व्याख्या</h3>
+<div class="ai-text" id="aiText">अभी AI Analysis उपलब्ध नहीं है।</div><p class="muted" id="aiModel"></p>
 </div>
-
-<div class="confirm-item">
-<small>15 MINUTE</small>
-<strong id="aiFifteen">—</strong>
-</div>
-
-</div>
-
-<div class="divider"></div>
-
-<h3>AI की हिंदी व्याख्या</h3>
-
-<div class="ai-text" id="aiText">
-अभी AI Analysis उपलब्ध नहीं है।
-</div>
-
-<p class="muted" id="aiModel"></p>
-
-</div>
-
-<button id="refreshAI" style="margin-top:12px">
-Refresh AI Analysis
-</button>
-
+<button id="refreshAI" style="margin-top:12px">Refresh AI Analysis</button>
 </section>
 
-
-<section class="card">
-
-<h3>ज़रूरी जानकारी</h3>
-
-<p class="muted">
-यह तकनीकी विश्लेषण है, guaranteed trading call नहीं।
-Entry/SL/Target index के स्तर हैं, option premium के नहीं।
-AI मूल Market Signal को नहीं बदलता।
-FII/DII डेटा उपलब्धता NSE की रिपोर्ट पर निर्भर है।
-FII/DII डेटा आमतौर पर रिपोर्ट की तारीख के अनुसार होता है,
-इसे लाइव खरीद-बिक्री न समझें।
-पहले paper trading करें।
-Overnight positions में gap risk रहता है।
-Alert केवल सूचना देता है, कोई order place नहीं करता।
-</p>
-
+<section class="card"><h3>ज़रूरी जानकारी</h3>
+<p class="muted">यह तकनीकी विश्लेषण है, guaranteed trading call नहीं। Entry/SL/Target index के स्तर हैं, option premium के नहीं। AI मूल Market Signal को नहीं बदलता। FII/DII डेटा उपलब्धता NSE की रिपोर्ट पर निर्भर है। FII/DII डेटा आमतौर पर रिपोर्ट की तारीख के अनुसार होता है, इसे लाइव खरीद-बिक्री न समझें। पहले paper trading करें। Overnight positions में gap risk रहता है। Alert केवल सूचना देता है, कोई order place नहीं करता।</p>
 </section>
-
-
-<footer>
-Paper Trading First • यह ऐप कोई order place नहीं करता।
-</footer>
-
+<footer>Paper Trading First • यह ऐप कोई order place नहीं करता।</footer>
 
 <script>
+"use strict";
 
 const API = "https://nifty-sensex-trader.onrender.com";
+const REQUEST_TIMEOUT_MS = 18000;
+const POLL_INTERVAL_MS = 120000;
 
 let symbol = "NIFTY";
 let tf = "15m";
 let alertBusy = false;
+let analysisBusy = false;
+let aiBusy = false;
+let statusBusy = false;
+let overviewBusy = false;
 
 const $ = id => document.getElementById(id);
 
-
 function fmt(value){
-
-    if(value === null || value === undefined || value === ""){
-        return "—";
-    }
-
+    if(value === null || value === undefined || value === "") return "—";
     const number = Number(value);
-
-    if(!Number.isFinite(number)){
-        return "—";
-    }
-
-    return number.toLocaleString("en-IN", {
-        maximumFractionDigits: 2
-    });
+    if(!Number.isFinite(number)) return "—";
+    return number.toLocaleString("en-IN",{maximumFractionDigits:2});
 }
-
 
 function setSignalStyle(element, signal){
-
     element.className = "value";
-
     const value = String(signal || "").toUpperCase();
-
-    if(value.includes("CALL") || value.includes("BULLISH")){
-        element.classList.add("good");
-    }
-    else if(value.includes("PUT") || value.includes("BEARISH")){
-        element.classList.add("bad");
-    }
-    else{
-        element.classList.add("warn");
-    }
+    if(value.includes("CALL") || value.includes("BULLISH")) element.classList.add("good");
+    else if(value.includes("PUT") || value.includes("BEARISH")) element.classList.add("bad");
+    else element.classList.add("warn");
 }
 
-
-function setNetStyle(element, value){
-
+function setNetStyle(element,value){
     element.className = "fii-number";
-
-    if(value > 0){
-        element.classList.add("good");
-    }
-    else if(value < 0){
-        element.classList.add("bad");
-    }
-    else{
-        element.classList.add("warn");
-    }
+    if(value > 0) element.classList.add("good");
+    else if(value < 0) element.classList.add("bad");
+    else element.classList.add("warn");
 }
-
-
-// GEMINI TEXT CLEANER
 
 function cleanAIText(text){
-
     return String(text || "")
-        .replace(/\\?\*\*/g, "")
-        .replace(/\\?\*/g, "")
-        .replace(/^#{1,6}\s*/gm, "")
-        .replace(/^>\s*/gm, "")
-        .replace(/^\s*[-*]\s+/gm, "• ")
-        .replace(/^[-_]{3,}\s*$/gm, "")
-        .replace(/\\n/g, "\n")
+        .replace(/\\?\*\*/g,"")
+        .replace(/\\?\*/g,"")
+        .replace(/^#{1,6}\s*/gm,"")
+        .replace(/^>\s*/gm,"")
+        .replace(/^\s*[-*]\s+/gm,"• ")
+        .replace(/^[-_]{3,}\s*$/gm,"")
+        .replace(/\\n/g,"\n")
         .trim();
 }
 
+/* Timeout se slow ya atki hui request page ko anant samay tak wait nahi karayegi. */
+async function fetchJSON(url){
+    const controller = new AbortController();
+    const timeoutId = setTimeout(()=>controller.abort(),REQUEST_TIMEOUT_MS);
+    try{
+        const response = await fetch(url,{
+            method:"GET",
+            headers:{"Accept":"application/json"},
+            cache:"no-store",
+            signal:controller.signal
+        });
+        let data;
+        try{ data = await response.json(); }
+        catch(error){ throw new Error("Server का response समझ नहीं आया।"); }
+
+        if(!response.ok){
+            const message = typeof data.detail === "string"
+                ? data.detail
+                : JSON.stringify(data.detail || data);
+            throw new Error(message || "Server request failed");
+        }
+        return data;
+    }catch(error){
+        if(error.name === "AbortError"){
+            throw new Error("Server response में समय लग रहा है। थोड़ी देर बाद कोशिश करें।");
+        }
+        throw error;
+    }finally{
+        clearTimeout(timeoutId);
+    }
+}
 
 function updateFiiDii(institutional){
-
     const fii = institutional?.fii_dii || {};
-
     if(fii.status !== "CONNECTED"){
-
         $("fiiStatus").textContent = "DATA UNAVAILABLE";
         $("fiiNet").textContent = "—";
         $("diiNet").textContent = "—";
@@ -480,664 +220,286 @@ function updateFiiDii(institutional){
         $("diiAction").textContent = "DII डेटा उपलब्ध नहीं";
         $("fiiBias").textContent = "—";
         $("fiiDate").textContent = fii.date || "—";
-
-        $("fiiMessage").textContent =
-            fii.message || "NSE से FII/DII डेटा प्राप्त नहीं हुआ।";
-
+        $("fiiMessage").textContent = fii.message || "NSE से FII/DII डेटा प्राप्त नहीं हुआ।";
         return;
     }
 
     const fiiValue = fii.fii_net_cr;
     const diiValue = fii.dii_net_cr;
 
-    $("fiiNet").textContent =
-        fiiValue === null || fiiValue === undefined
-        ? "—"
-        : (Number(fiiValue) > 0 ? "+" : "") + fmt(fiiValue) + " Cr";
+    $("fiiNet").textContent = fiiValue == null ? "—" : (Number(fiiValue)>0?"+":"")+fmt(fiiValue)+" Cr";
+    $("diiNet").textContent = diiValue == null ? "—" : (Number(diiValue)>0?"+":"")+fmt(diiValue)+" Cr";
 
-    $("diiNet").textContent =
-        diiValue === null || diiValue === undefined
-        ? "—"
-        : (Number(diiValue) > 0 ? "+" : "") + fmt(diiValue) + " Cr";
+    if(fiiValue != null){
+        setNetStyle($("fiiNet"),Number(fiiValue));
+        $("fiiAction").textContent = Number(fiiValue)>0?"Net Buying":Number(fiiValue)<0?"Net Selling":"Neutral";
+    }else $("fiiAction").textContent = "डेटा उपलब्ध नहीं";
 
-    if(fiiValue !== null && fiiValue !== undefined){
-        setNetStyle($("fiiNet"), Number(fiiValue));
-        $("fiiAction").textContent =
-            Number(fiiValue) > 0 ? "Net Buying" :
-            Number(fiiValue) < 0 ? "Net Selling" : "Neutral";
-    }
-    else{
-        $("fiiAction").textContent = "डेटा उपलब्ध नहीं";
-    }
-
-    if(diiValue !== null && diiValue !== undefined){
-        setNetStyle($("diiNet"), Number(diiValue));
-        $("diiAction").textContent =
-            Number(diiValue) > 0 ? "Net Buying" :
-            Number(diiValue) < 0 ? "Net Selling" : "Neutral";
-    }
-    else{
-        $("diiAction").textContent = "डेटा उपलब्ध नहीं";
-    }
+    if(diiValue != null){
+        setNetStyle($("diiNet"),Number(diiValue));
+        $("diiAction").textContent = Number(diiValue)>0?"Net Buying":Number(diiValue)<0?"Net Selling":"Neutral";
+    }else $("diiAction").textContent = "डेटा उपलब्ध नहीं";
 
     $("fiiBias").textContent = fii.bias || "—";
     $("fiiDate").textContent = fii.date || "—";
     $("fiiStatus").textContent = "● " + fii.status;
-
-    $("fiiMessage").textContent =
-        "FII/DII Net Value रिपोर्टेड डेटा है। यह लाइव ऑर्डर फ्लो नहीं है।";
+    $("fiiMessage").textContent = "FII/DII Net Value रिपोर्टेड डेटा है। यह लाइव ऑर्डर फ्लो नहीं है।";
 }
-
-
-async function fetchJSON(url){
-
-    const response = await fetch(url);
-
-    let data;
-
-    try{
-        data = await response.json();
-    }
-    catch(error){
-        throw new Error("Server का response समझ नहीं आया।");
-    }
-
-    if(!response.ok){
-
-        const message =
-            typeof data.detail === "string"
-            ? data.detail
-            : JSON.stringify(data.detail || data);
-
-        throw new Error(message);
-    }
-
-    return data;
-}
-
-
-// BROKER STATUS
 
 async function loadStatus(){
-
+    if(statusBusy) return;
+    statusBusy = true;
     try{
-
-        const data = await fetchJSON(API + "/api/status");
-
-        $("status").textContent =
-            data.live_data
-            ? "● LIVE"
-            : "● " + (data.mode || "CONNECTED");
-
-        $("status").className =
-            "pill " + (data.live_data ? "good" : "warn");
-
-        $("notice").textContent =
-            data.message || "Angel One connection status received.";
-
-    }
-    catch(error){
-
+        const data = await fetchJSON(API+"/api/status");
+        $("status").textContent = data.live_data ? "● LIVE" : "● "+(data.mode || "CONNECTED");
+        $("status").className = "pill "+(data.live_data?"good":"warn");
+        $("notice").textContent = data.message || "Angel One connection status received.";
+    }catch(error){
         $("status").textContent = "API unavailable";
-
-        $("notice").textContent =
-            "Backend से संपर्क नहीं हो पाया। Render service जाँचें।";
-    }
+        $("status").className = "pill bad";
+        $("notice").textContent = "Backend से संपर्क नहीं हो पाया: "+error.message;
+    }finally{statusBusy=false;}
 }
-
-
-// MARKET OVERVIEW
 
 async function loadOverview(){
-
+    if(overviewBusy) return;
+    overviewBusy = true;
     try{
-
-        const data = await fetchJSON(
-            API + "/api/market/overview"
-        );
-
+        const data = await fetchJSON(API+"/api/market/overview");
         const markets = data.markets || {};
-
         for(const name of ["NIFTY","SENSEX"]){
-
             const market = markets[name] || {};
-
-            $(name.toLowerCase()).textContent =
-                fmt(market.price);
-
-            $(name.toLowerCase() + "Mode").textContent =
-                market.mode || "डेटा उपलब्ध नहीं";
+            $(name.toLowerCase()).textContent = fmt(market.price);
+            const freshness = market.quote_freshness;
+            let mode = market.mode || "डेटा उपलब्ध नहीं";
+            if(freshness && freshness.fresh === false) mode += " • पुराना डेटा";
+            $(name.toLowerCase()+"Mode").textContent = mode;
         }
-
-    }
-    catch(error){
-        console.log("Overview error:", error);
-    }
+    }catch(error){
+        console.warn("Overview error:",error);
+    }finally{overviewBusy=false;}
 }
 
-
-// SINGLE TIMEFRAME ANALYSIS
-
 async function loadAnalysis(){
-
-    $("analysisStatus").textContent =
-        "Market analysis लोड हो रहा है…";
-
+    if(analysisBusy) return;
+    analysisBusy = true;
+    $("refresh").disabled = true;
+    $("analysisStatus").textContent = "Market analysis लोड हो रहा है…";
     try{
-
-        const data = await fetchJSON(
-            API + "/api/market/analysis?symbol="
-            + encodeURIComponent(symbol)
-            + "&timeframe="
-            + encodeURIComponent(tf)
-        );
-
+        const data = await fetchJSON(API+"/api/market/analysis?symbol="+encodeURIComponent(symbol)+"&timeframe="+encodeURIComponent(tf));
         const signal = data.signal || {};
         const indicators = data.indicators || {};
-
         $("price").textContent = fmt(data.price);
-
-        $("signal").textContent =
-            signal.signal || "WAIT";
-
-        setSignalStyle($("signal"), signal.signal);
-
+        $("signal").textContent = signal.signal || "WAIT";
+        setSignalStyle($("signal"),signal.signal);
         $("ema20").textContent = fmt(indicators.ema_20);
         $("ema50").textContent = fmt(indicators.ema_50);
         $("rsi").textContent = fmt(indicators.rsi);
         $("entry").textContent = fmt(signal.entry);
         $("sl").textContent = fmt(signal.stop_loss);
         $("target").textContent = fmt(signal.target);
-
-        $("updated").textContent =
-            data.updated_at
-            ? new Date(data.updated_at).toLocaleString("en-IN")
-            : "—";
-
+        $("updated").textContent = data.updated_at ? new Date(data.updated_at).toLocaleString("en-IN") : "—";
         $("reason").textContent = signal.reason || "";
-
-        $("analysisStatus").textContent =
-            symbol + " • " + (data.timeframe_label || tf);
-
-    }
-    catch(error){
-
-        $("analysisStatus").textContent =
-            "डेटा उपलब्ध नहीं: " + error.message;
-
+        $("analysisStatus").textContent = symbol+" • "+(data.timeframe_label || tf);
+    }catch(error){
+        $("analysisStatus").textContent = "डेटा उपलब्ध नहीं: "+error.message;
         $("price").textContent = "—";
         $("signal").textContent = "WAIT";
-        setSignalStyle($("signal"), "WAIT");
-
-        for(const id of [
-            "ema20","ema50","rsi","entry","sl","target","updated"
-        ]){
-            $(id).textContent = "—";
-        }
-
-        $("reason").textContent =
-            "Market data उपलब्ध होने पर analysis दिखाई देगा।";
+        setSignalStyle($("signal"),"WAIT");
+        for(const id of ["ema20","ema50","rsi","entry","sl","target","updated"]) $(id).textContent="—";
+        $("reason").textContent = "Market data उपलब्ध होने पर analysis दिखाई देगा।";
+    }finally{
+        analysisBusy=false;
+        $("refresh").disabled=false;
     }
 }
-
-
-// GEMINI AI ANALYSIS + FII DII
 
 async function loadAI(){
-
-    const button = $("refreshAI");
-
-    button.disabled = true;
-
-    $("aiStatus").textContent =
-        "Gemini AI से हिंदी Analysis प्राप्त हो रहा है…";
-
+    if(aiBusy) return;
+    aiBusy = true;
+    $("refreshAI").disabled = true;
+    $("aiStatus").textContent = "Gemini AI से हिंदी Analysis प्राप्त हो रहा है…";
     $("aiText").textContent = "कृपया इंतजार करें…";
-
     try{
-
-        const data = await fetchJSON(
-            API + "/api/market/ai-analysis?symbol="
-            + encodeURIComponent(symbol)
-        );
-
+        const data = await fetchJSON(API+"/api/market/ai-analysis?symbol="+encodeURIComponent(symbol));
         const market = data.market_analysis || {};
         const confirmation = market.confirmation || {};
-
         updateFiiDii(market.institutional || {});
-
-        $("aiSignal").textContent =
-            data.original_signal || market.signal || "WAIT";
-
-        setSignalStyle(
-            $("aiSignal"),
-            data.original_signal || market.signal
-        );
-
-        $("aiDirection").textContent =
-            "Market Direction: "
-            + (data.original_direction || market.direction || "NEUTRAL");
-
-        $("aiDaily").textContent =
-            (confirmation.daily?.direction || "—")
-            + " / "
-            + (confirmation.daily?.signal || "—");
-
-        $("aiHourly").textContent =
-            (confirmation.one_hour?.direction || "—")
-            + " / "
-            + (confirmation.one_hour?.signal || "—");
-
-        $("aiFifteen").textContent =
-            (confirmation.fifteen_minute?.direction || "—")
-            + " / "
-            + (confirmation.fifteen_minute?.signal || "—");
-
-        // साफ हिंदी टेक्स्ट दिखाएँ
-        $("aiText").textContent = cleanAIText(
-            data.ai_analysis_hindi ||
-            "Gemini ने कोई हिंदी व्याख्या नहीं दी।"
-        );
-
-        $("aiModel").textContent =
-            "AI Model: " + (data.ai_model || "Configured model");
-
-        $("aiStatus").textContent =
-            data.status === "AI_ANALYSIS_SUCCESS"
-            ? "✓ Gemini AI Analysis सफल"
-            : "AI Analysis प्राप्त हुआ";
-
-    }
-    catch(error){
-
-        $("aiStatus").textContent =
-            "AI Analysis उपलब्ध नहीं: " + error.message;
-
-        $("aiText").textContent =
-            "Gemini API या Market Data में समस्या हो सकती है। थोड़ी देर बाद दोबारा प्रयास करें।";
-
-        $("aiSignal").textContent = "—";
-        $("aiDirection").textContent = "—";
-        $("aiDaily").textContent = "—";
-        $("aiHourly").textContent = "—";
-        $("aiFifteen").textContent = "—";
-        $("aiModel").textContent = "";
-
-        $("fiiStatus").textContent = "DATA UNAVAILABLE";
-        $("fiiMessage").textContent =
-            "AI API से institutional data प्राप्त नहीं हुआ। Refresh करके देखें।";
-    }
-    finally{
-        button.disabled = false;
+        $("aiSignal").textContent = data.original_signal || market.signal || "WAIT";
+        setSignalStyle($("aiSignal"),data.original_signal || market.signal);
+        $("aiDirection").textContent = "Market Direction: "+(data.original_direction || market.direction || "NEUTRAL");
+        $("aiDaily").textContent = (confirmation.daily?.direction || "—")+" / "+(confirmation.daily?.signal || "—");
+        $("aiHourly").textContent = (confirmation.one_hour?.direction || "—")+" / "+(confirmation.one_hour?.signal || "—");
+        $("aiFifteen").textContent = (confirmation.fifteen_minute?.direction || "—")+" / "+(confirmation.fifteen_minute?.signal || "—");
+        $("aiText").textContent = cleanAIText(data.ai_analysis_hindi || "Gemini ने कोई हिंदी व्याख्या नहीं दी।");
+        $("aiModel").textContent = "AI Model: "+(data.ai_model || "Configured model");
+        $("aiStatus").textContent = data.status==="AI_ANALYSIS_SUCCESS" ? "✓ Gemini AI Analysis सफल" : "AI Analysis प्राप्त हुआ";
+    }catch(error){
+        $("aiStatus").textContent = "AI Analysis उपलब्ध नहीं: "+error.message;
+        $("aiText").textContent = "Gemini API या Market Data में समस्या हो सकती है। थोड़ी देर बाद दोबारा प्रयास करें।";
+        $("aiSignal").textContent="—";$("aiDirection").textContent="—";
+        $("aiDaily").textContent="—";$("aiHourly").textContent="—";$("aiFifteen").textContent="—";$("aiModel").textContent="";
+        $("fiiStatus").textContent="DATA UNAVAILABLE";
+        $("fiiMessage").textContent="AI API से institutional data प्राप्त नहीं हुआ। Refresh करके देखें।";
+    }finally{
+        aiBusy=false;
+        $("refreshAI").disabled=false;
     }
 }
-
-
-// ALERT HELPERS
 
 function getAlertMood(data){
-
-    return data.current_mood ||
-        data.mood?.current ||
-        data.mood?.current_mood ||
-        {};
+    return data.current_mood || data.mood?.current || data.mood?.current_mood || {};
 }
-
-
-function getAlertPosition(data){
-
-    return data.position || {};
-}
-
+function getAlertPosition(data){return data.position || {};}
 
 function showAlertMessages(alerts){
-
-    const container = $("alertMessages");
-    container.innerHTML = "";
-
-    if(!Array.isArray(alerts) || alerts.length === 0){
-
-        container.textContent =
-            "इस Check में कोई नया Mood Change या Exit Alert नहीं मिला।";
-
+    const container=$("alertMessages");
+    container.replaceChildren();
+    if(!Array.isArray(alerts)||alerts.length===0){
+        container.textContent="इस Check में कोई नया Mood Change या Exit Alert नहीं मिला।";
         return;
     }
-
-    alerts.forEach(alert => {
-
-        const item = document.createElement("div");
-        item.className = "alert-item";
-
-        const type = String(alert.type || "").toUpperCase();
-
-        if(type.includes("EXIT") ||
-           type.includes("STOP_LOSS") ||
-           type.includes("TARGET")){
-            item.classList.add("warning");
-        }
-        else if(type.includes("MOOD")){
-            item.classList.add("mood");
-        }
-        else{
-            item.classList.add("success");
-        }
-
-        const heading = document.createElement("strong");
-
-        heading.textContent =
-            type === "MARKET_MOOD_CHANGE"
-            ? "MARKET MOOD CHANGE"
-            : type === "EXIT_ALERT"
-            ? "EXIT ALERT"
-            : (alert.type || "MARKET ALERT");
-
-        const message = document.createElement("div");
-
-        message.textContent =
-            alert.message ||
-            alert.status ||
-            alert.exit_status ||
-            "नया Alert प्राप्त हुआ।";
-
-        item.appendChild(heading);
-        item.appendChild(message);
-
-        if(alert.old_mood || alert.new_mood){
-
-            const details = document.createElement("div");
-            details.className = "muted";
-
-            details.textContent =
-                "पुराना Mood: " +
-                JSON.stringify(alert.old_mood || {}) +
-                " | नया Mood: " +
-                JSON.stringify(alert.new_mood || {});
-
+    alerts.forEach(alert=>{
+        const item=document.createElement("div");
+        item.className="alert-item";
+        const type=String(alert.type||"").toUpperCase();
+        if(type.includes("EXIT")||type.includes("STOP_LOSS")||type.includes("TARGET")) item.classList.add("warning");
+        else if(type.includes("MOOD")) item.classList.add("mood");
+        else item.classList.add("success");
+        const heading=document.createElement("strong");
+        heading.textContent=type==="MARKET_MOOD_CHANGE"?"MARKET MOOD CHANGE":type==="EXIT_ALERT"?"EXIT ALERT":(alert.type||"MARKET ALERT");
+        const message=document.createElement("div");
+        message.textContent=alert.message||alert.status||alert.exit_status||"नया Alert प्राप्त हुआ।";
+        item.append(heading,message);
+        if(alert.old_mood||alert.new_mood){
+            const details=document.createElement("div");
+            details.className="muted";
+            details.textContent="पुराना Mood: "+JSON.stringify(alert.old_mood||{})+" | नया Mood: "+JSON.stringify(alert.new_mood||{});
             item.appendChild(details);
         }
-
         if(Array.isArray(alert.changed_fields)){
-
-            const changed = document.createElement("div");
-            changed.className = "muted";
-            changed.textContent =
-                "बदले हुए भाग: " + alert.changed_fields.join(", ");
-
+            const changed=document.createElement("div");
+            changed.className="muted";
+            changed.textContent="बदले हुए भाग: "+alert.changed_fields.join(", ");
             item.appendChild(changed);
         }
-
         container.appendChild(item);
     });
 }
 
-
-// VALIDATE POSITION
-
 function getPositionParams(){
-
-    const selectedSymbol = $("alertSymbol").value;
-    const position = $("positionType").value;
-
-    const params = new URLSearchParams();
-
-    params.set("symbol", selectedSymbol);
-    params.set("position", position);
-
-    if(position === "NONE"){
-        return params;
+    const selectedSymbol=$("alertSymbol").value;
+    const position=$("positionType").value;
+    const params=new URLSearchParams();
+    params.set("symbol",selectedSymbol);
+    params.set("position",position);
+    if(position==="NONE") return params;
+    const entry=Number($("positionEntry").value);
+    const stopLoss=Number($("positionSL").value);
+    const target=Number($("positionTarget").value);
+    if(!Number.isFinite(entry)||!Number.isFinite(stopLoss)||!Number.isFinite(target)||$("positionEntry").value===""||$("positionSL").value===""||$("positionTarget").value===""){
+        throw new Error("CALL/PUT के लिए Entry, Stop Loss और Target तीनों भरें।");
     }
-
-    const entry = Number($("positionEntry").value);
-    const stopLoss = Number($("positionSL").value);
-    const target = Number($("positionTarget").value);
-
-    if(
-        !Number.isFinite(entry) ||
-        !Number.isFinite(stopLoss) ||
-        !Number.isFinite(target) ||
-        $("positionEntry").value === "" ||
-        $("positionSL").value === "" ||
-        $("positionTarget").value === ""
-    ){
-        throw new Error(
-            "CALL/PUT के लिए Entry, Stop Loss और Target तीनों भरें।"
-        );
-    }
-
-    if(position === "CALL" && !(stopLoss < entry && entry < target)){
-        throw new Error(
-            "CALL में Stop Loss < Entry < Target होना चाहिए।"
-        );
-    }
-
-    if(position === "PUT" && !(target < entry && entry < stopLoss)){
-        throw new Error(
-            "PUT में Target < Entry < Stop Loss होना चाहिए।"
-        );
-    }
-
-    params.set("entry", String(entry));
-    params.set("stop_loss", String(stopLoss));
-    params.set("target", String(target));
-
+    if(position==="CALL"&&!(stopLoss<entry&&entry<target)) throw new Error("CALL में Stop Loss < Entry < Target होना चाहिए।");
+    if(position==="PUT"&&!(target<entry&&entry<stopLoss)) throw new Error("PUT में Target < Entry < Stop Loss होना चाहिए।");
+    params.set("entry",String(entry));params.set("stop_loss",String(stopLoss));params.set("target",String(target));
     return params;
 }
 
-
-// MARKET MOOD AND EXIT ALERT CHECK
-
 async function loadAlerts(){
-
     if(alertBusy) return;
-
-    alertBusy = true;
-
-    const button = $("checkAlerts");
-    button.disabled = true;
-
-    $("alertStatus").textContent = "Checking…";
-
+    alertBusy=true;
+    $("checkAlerts").disabled=true;
+    $("alertStatus").textContent="Checking…";
     try{
-
-        const params = getPositionParams();
-
-        const data = await fetchJSON(
-            API + "/api/market/alerts?" + params.toString()
-        );
-
-        const mood = getAlertMood(data);
-        const position = getAlertPosition(data);
-
-        const signal = mood.signal || "—";
-        const direction = mood.direction || "—";
-
-        $("currentMood").textContent =
-            signal + " / " + direction;
-
-        const daily = mood.daily || {};
-        const hourly = mood.one_hour || mood.hourly || {};
-        const fifteen = mood.fifteen_minute || {};
-
-        $("currentMoodDetails").textContent =
-            "Daily: " + (daily.direction || "—") +
-            " | 1 Hour: " + (hourly.direction || "—") +
-            " | 15 Min: " + (fifteen.direction || "—");
-
-        const moodStatus =
-            data.mood_status ||
-            data.mood?.status ||
-            "CHECKED";
-
-        $("alertStatus").textContent = moodStatus;
-
-        const positionType =
-            position.type ||
-            $("positionType").value;
-
-        const exitStatus =
-            position.exit_status ||
-            data.exit_status ||
-            "—";
-
-        $("positionStatus").textContent =
-            positionType + " / " + exitStatus;
-
-        $("positionDetails").textContent =
-            "Live Index Price: " + fmt(
-                position.live_price ?? data.current_price
-            ) +
-            " | Entry: " + fmt(position.entry) +
-            " | SL: " + fmt(position.stop_loss) +
-            " | Target: " + fmt(position.target);
-
-        showAlertMessages(data.alerts || []);
-
-        const checkedAt =
-            data.updated_at ||
-            data.checked_at;
-
-        $("alertUpdated").textContent =
-            "Last check: " +
-            (checkedAt
-                ? new Date(checkedAt).toLocaleString("en-IN")
-                : new Date().toLocaleString("en-IN"));
-
-        if(data.status === "SUCCESS" ||
-           data.status === "ALERTS_CHECKED"){
-            $("alertStatus").className = "pill good";
-        }
-        else{
-            $("alertStatus").className = "pill warn";
-        }
-
-        if(data.note){
-            $("positionDetails").textContent +=
-                " | " + data.note;
-        }
-
-    }
-    catch(error){
-
-        $("alertStatus").textContent = "ALERT ERROR";
-        $("alertStatus").className = "pill bad";
-
-        $("alertMessages").textContent = error.message;
-
-    }
-    finally{
-
-        alertBusy = false;
-        button.disabled = false;
+        const params=getPositionParams();
+        const data=await fetchJSON(API+"/api/market/alerts?"+params.toString());
+        const mood=getAlertMood(data);
+        const position=getAlertPosition(data);
+        $("currentMood").textContent=(mood.signal||"—")+" / "+(mood.direction||"—");
+        const daily=mood.daily||{},hourly=mood.one_hour||mood.hourly||{},fifteen=mood.fifteen_minute||{};
+        $("currentMoodDetails").textContent="Daily: "+(daily.direction||"—")+" | 1 Hour: "+(hourly.direction||"—")+" | 15 Min: "+(fifteen.direction||"—");
+        $("alertStatus").textContent=data.mood_status||data.mood?.status||"CHECKED";
+        const positionType=position.type||$("positionType").value;
+        $("positionStatus").textContent=positionType+" / "+(position.exit_status||data.exit_status||"—");
+        $("positionDetails").textContent="Live Index Price: "+fmt(position.live_price??data.current_price)+" | Entry: "+fmt(position.entry)+" | SL: "+fmt(position.stop_loss)+" | Target: "+fmt(position.target);
+        showAlertMessages(data.alerts||[]);
+        const checkedAt=data.updated_at||data.checked_at;
+        $("alertUpdated").textContent="Last check: "+(checkedAt?new Date(checkedAt).toLocaleString("en-IN"):new Date().toLocaleString("en-IN"));
+        $("alertStatus").className=(data.status==="SUCCESS"||data.status==="ALERTS_CHECKED")?"pill good":"pill warn";
+        if(data.note) $("positionDetails").textContent+=" | "+data.note;
+    }catch(error){
+        $("alertStatus").textContent="ALERT ERROR";
+        $("alertStatus").className="pill bad";
+        $("alertMessages").textContent=error.message;
+    }finally{
+        alertBusy=false;
+        $("checkAlerts").disabled=false;
     }
 }
 
-
-// TIMEFRAME BUTTONS
-
-document.querySelectorAll("[data-tf]").forEach(button => {
-
-    button.onclick = () => {
-
-        tf = button.dataset.tf;
-
-        document.querySelectorAll("[data-tf]").forEach(item => {
-            item.classList.toggle("active", item === button);
-        });
-
+/* Tab changes: sirf zaroori endpoint call hota hai. */
+document.querySelectorAll("[data-tf]").forEach(button=>{
+    button.addEventListener("click",()=>{
+        if(tf===button.dataset.tf) return;
+        tf=button.dataset.tf;
+        document.querySelectorAll("[data-tf]").forEach(item=>item.classList.toggle("active",item===button));
         loadAnalysis();
-    };
-
+    });
 });
 
-
-// SYMBOL BUTTONS
-
-document.querySelectorAll("[data-symbol]").forEach(button => {
-
-    button.onclick = () => {
-
-        symbol = button.dataset.symbol;
-
-        document.querySelectorAll("[data-symbol]").forEach(item => {
-            item.classList.toggle("active", item === button);
-        });
-
+document.querySelectorAll("[data-symbol]").forEach(button=>{
+    button.addEventListener("click",()=>{
+        if(symbol===button.dataset.symbol) return;
+        symbol=button.dataset.symbol;
+        document.querySelectorAll("[data-symbol]").forEach(item=>item.classList.toggle("active",item===button));
         loadAnalysis();
         loadAI();
-    };
-
-});
-
-
-// ALERT SYMBOL SELECT
-
-$("alertSymbol").addEventListener("change", () => {
-    loadAlerts();
-});
-
-
-// POSITION TYPE SELECT
-
-$("positionType").addEventListener("change", () => {
-
-    const isNone = $("positionType").value === "NONE";
-
-    ["positionEntry","positionSL","positionTarget"].forEach(id => {
-        $(id).disabled = isNone;
     });
-
-    if(isNone){
-        $("positionStatus").textContent =
-            "कोई Position सेट नहीं है";
-    }
 });
 
-
-// REFRESH BUTTONS
-
-$("refresh").onclick = () => {
-    loadStatus();
-    loadOverview();
-    loadAnalysis();
-};
-
-$("refreshAI").onclick = () => {
-    loadAI();
-};
-
-$("checkAlerts").onclick = () => {
-    loadAlerts();
-};
-
-
-// INITIAL LOAD
-
-["positionEntry","positionSL","positionTarget"].forEach(id => {
-    $(id).disabled = true;
+$("alertSymbol").addEventListener("change",loadAlerts);
+$("positionType").addEventListener("change",()=>{
+    const isNone=$("positionType").value==="NONE";
+    ["positionEntry","positionSL","positionTarget"].forEach(id=>{$(id).disabled=isNone;});
+    if(isNone) $("positionStatus").textContent="कोई Position सेट नहीं है";
 });
 
-loadStatus();
-loadOverview();
-loadAnalysis();
-loadAI();
-loadAlerts();
+$("refresh").addEventListener("click",loadAnalysis);
+$("refreshAI").addEventListener("click",loadAI);
+$("checkAlerts").addEventListener("click",loadAlerts);
 
+/* First screen load: calls parallel, not one after another. */
+["positionEntry","positionSL","positionTarget"].forEach(id=>{$(id).disabled=true;});
+Promise.allSettled([loadStatus(),loadOverview(),loadAnalysis(),loadAI(),loadAlerts()]);
 
-// ALERT AUTO CHECK - EVERY 60 SECONDS
-
-setInterval(() => {
-
-    if(document.visibilityState === "visible"){
-
+/* Slow polling reduced: dashboard refreshes every 2 minutes, only while visible. */
+let pollTimer=null;
+function startPolling(){
+    if(pollTimer!==null) return;
+    pollTimer=setInterval(()=>{
+        if(document.visibilityState!=="visible") return;
         loadStatus();
         loadOverview();
         loadAlerts();
-
+    },POLL_INTERVAL_MS);
+}
+function stopPolling(){
+    if(pollTimer!==null){
+        clearInterval(pollTimer);
+        pollTimer=null;
     }
-
-}, 60000);
-
+}
+document.addEventListener("visibilitychange",()=>{
+    if(document.visibilityState==="visible"){
+        loadStatus();
+        loadOverview();
+        startPolling();
+    }else{
+        stopPolling();
+    }
+});
+startPolling();
 </script>
-
 </body>
 </html>
