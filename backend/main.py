@@ -48,7 +48,15 @@ QUOTE_MAX_AGE_SECONDS = 180
 
 MOOD_HISTORY = {}
 ALERT_STATE = {}
+# ANALYSIS CACHE
+ANALYSIS_CACHE = {}
+ANALYSIS_CACHE_LOCK = RLock()
 
+ANALYSIS_CACHE_TTL = {
+    "15m": 300,
+    "1h": 900,
+    "1d": 3600,
+}
 app = FastAPI(title=APP_TITLE)
 
 app.add_middleware(
