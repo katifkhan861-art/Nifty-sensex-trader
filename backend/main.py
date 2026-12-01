@@ -495,8 +495,6 @@ def get_closed_candles(candles, timeframe):
 # =========================================================
 # TIMEFRAME ANALYSIS
 # =========================================================
-
-
 def analyze_timeframe(symbol, timeframe):
     symbol = normalize_symbol(symbol)
     timeframe = validate_timeframe(timeframe)
@@ -505,10 +503,8 @@ def analyze_timeframe(symbol, timeframe):
 
     with ANALYSIS_CACHE_LOCK:
         cached = ANALYSIS_CACHE.get(cache_key)
-
         if cached:
             age = time_module.monotonic() - cached["saved_at"]
-
             if age < ANALYSIS_CACHE_TTL[timeframe]:
                 return cached["data"].copy()
 
@@ -537,12 +533,10 @@ def analyze_timeframe(symbol, timeframe):
 
     for field in required:
         value = safe_number(indicators.get(field))
-
         if value is None:
             raise RuntimeError(
                 f"Invalid or missing indicator: {field}"
             )
-
         values[field] = value
 
     price = values["close"]
@@ -557,6 +551,9 @@ def analyze_timeframe(symbol, timeframe):
     if price <= 0 or atr <= 0:
         raise RuntimeError("Invalid price or ATR")
 
+    volume_ratio = safe_number(indicators.get("volume_ratio"))
+    volume_signal = indicators.get("volume_signal", "UNAVAILABLE")
+
     signal = generate_signal(
         price=price,
         ema_20=ema20,
@@ -566,10 +563,15 @@ def analyze_timeframe(symbol, timeframe):
         macd_signal=macd_signal,
         atr=atr,
         adx=adx,
+        volume_ratio=volume_ratio,
+        volume_signal=volume_signal,
     )
 
     if not isinstance(signal, dict):
         raise RuntimeError("Invalid signal response")
+
+    # Frontend compatibility: old and new entry field names.
+    signal["entry"] = signal.get("entry_price")
 
     if price > ema20 and ema20 > ema50 and macd > macd_signal:
         direction = "BULLISH"
@@ -590,6 +592,11 @@ def analyze_timeframe(symbol, timeframe):
             "macd_signal": macd_signal,
             "atr": atr,
             "adx": adx,
+            "volume": indicators.get("volume"),
+            "average_volume_20": indicators.get("average_volume_20"),
+            "volume_ratio": volume_ratio,
+            "volume_signal": volume_signal,
+            "volume_available": indicators.get("volume_available", False),
         },
         "signal": signal,
         "candle_confirmation": "CLOSED_CANDLES_ONLY",
@@ -602,8 +609,6 @@ def analyze_timeframe(symbol, timeframe):
         }
 
     return result
-
-
 
 # =======================================================
 # PARTICIPANT POSITION SUMMARY
