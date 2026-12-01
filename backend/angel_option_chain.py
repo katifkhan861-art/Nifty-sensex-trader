@@ -1,356 +1,420 @@
+"""Angel One NIFTY options/futures instruments and quote WebSocket.
 
-import requests
+Safety notes:
+- This module reads market data only; it never places orders.
+- WebSocket quotes are marked fresh only when both server receive time and
+  Angel exchange timestamp are within the configured age window.
+- OI change is measured from the first valid quote captured by this process
+  during market hours. It is NOT the official 09:15 opening OI.
+"""
+import math
 import threading
-
+import time as time_module
 from datetime import datetime, time
 from zoneinfo import ZoneInfo
 
+import requests
 from SmartApi.smartWebSocketV2 import SmartWebSocketV2
 
 
 IST = ZoneInfo("Asia/Kolkata")
-
 MASTER_URL = (
     "https://margincalculator.angelbroking.com/"
     "OpenAPI_File/files/OpenAPIScripMaster.json"
 )
+MASTER_CACHE_SECONDS = 6 * 60 * 60
+DEFAULT_MAX_AGE_SECONDS = 180
+FUTURE_TOLERANCE_SECONDS = 60
+MAX_STRIKE_COUNT = 50
 
 _option_quotes = {}
 _oi_baselines = {}
-
-_quote_lock = threading.Lock()
-
+_quote_lock = threading.RLock()
+_ws_lock = threading.Lock()
 _option_ws = None
 _ws_thread = None
 _ws_started = False
 _ws_status = "NOT_STARTED"
-
 _subscribed_tokens = set()
 _active_contracts = {}
 _baseline_date = None
+_master_cache = None
+_master_cache_at = 0.0
 
 
 def now_ist():
     return datetime.now(IST)
 
 
-def get_nifty_option_contracts(
-    spot,
-    expiry=None,
-    strike_count=10,
-):
+def _number(value, default=None):
     try:
-        spot = float(spot)
+        if value is None or value == "":
+            return default
+        number = float(value)
+        if not math.isfinite(number):
+            return default
+        return number
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
+def _expiry_date(value):
+    try:
+        return datetime.strptime(str(value).strip().upper(), "%d%b%Y").date()
+    except (TypeError, ValueError):
+        return None
+
+
+def _get_instrument_master(force_refresh=False):
+    """Fetch and cache Angel's instrument master to avoid repeated downloads."""
+    global _master_cache, _master_cache_at
+
+    now_mono = time_module.monotonic()
+    if (
+        not force_refresh
+        and isinstance(_master_cache, list)
+        and now_mono - _master_cache_at < MASTER_CACHE_SECONDS
+    ):
+        return _master_cache
+
+    response = requests.get(
+        MASTER_URL,
+        timeout=(10, 45),
+        headers={
+            "User-Agent": "Mozilla/5.0",
+            "Accept": "application/json",
+        },
+    )
+    response.raise_for_status()
+    payload = response.json()
+    if not isinstance(payload, list) or not payload:
+        raise ValueError("Angel instrument master returned invalid data")
+
+    _master_cache = payload
+    _master_cache_at = now_mono
+    return payload
+
+
+def _base_nifty_instruments(instruments, instrument_type):
+    return [
+        item for item in instruments
+        if isinstance(item, dict)
+        and str(item.get("exch_seg", "")).upper() == "NFO"
+        and str(item.get("name", "")).upper() == "NIFTY"
+        and str(item.get("instrumenttype", "")).upper() == instrument_type
+    ]
+
+
+def get_nifty_option_contracts(spot, expiry=None, strike_count=10):
+    """Return nearest-expiry NIFTY CE/PE contracts around ATM.
+
+    strike_count is the number of strikes on EACH side of ATM; the resulting
+    selection can therefore contain up to (2 * strike_count + 1) strikes.
+    """
+    try:
+        spot_value = _number(spot)
+        if spot_value is None or spot_value <= 0:
+            raise ValueError("Spot price must be greater than zero")
+
         strike_count = int(strike_count)
+        if not 1 <= strike_count <= MAX_STRIKE_COUNT:
+            raise ValueError(
+                f"strike_count must be between 1 and {MAX_STRIKE_COUNT}"
+            )
 
-        if spot <= 0 or strike_count < 1:
-            raise ValueError("Invalid spot or strike count")
-
-        response = requests.get(
-            MASTER_URL,
-            timeout=40,
-            headers={
-                "User-Agent": "Mozilla/5.0",
-                "Accept": "application/json",
-            },
-        )
-        response.raise_for_status()
-
-        instruments = response.json()
+        instruments = _get_instrument_master()
         today = now_ist().date()
+        option_rows = _base_nifty_instruments(instruments, "OPTIDX")
 
         expiry_map = {}
-
-        for item in instruments:
-            if (
-                item.get("exch_seg") != "NFO"
-                or item.get("name") != "NIFTY"
-                or item.get("instrumenttype") != "OPTIDX"
-            ):
-                continue
-
-            expiry_text = item.get("expiry", "")
-
-            try:
-                expiry_date = datetime.strptime(
-                    expiry_text,
-                    "%d%b%Y",
-                ).date()
-            except (ValueError, TypeError):
-                continue
-
-            if expiry_date >= today:
-                expiry_map[expiry_date] = expiry_text
+        for item in option_rows:
+            expiry_text = str(item.get("expiry", "")).strip().upper()
+            expiry_day = _expiry_date(expiry_text)
+            if expiry_day and expiry_day >= today:
+                expiry_map[expiry_day] = expiry_text
 
         if not expiry_map:
-            raise ValueError("No valid NIFTY expiry found")
+            raise ValueError("No valid future NIFTY option expiry found")
 
-        available = sorted(expiry_map.keys())
-
+        available_days = sorted(expiry_map)
         if expiry:
-            selected_date = datetime.strptime(
-                expiry,
-                "%d%b%Y",
-            ).date()
-
-            if selected_date not in expiry_map:
+            requested = _expiry_date(expiry)
+            if requested is None or requested not in expiry_map:
                 return {
                     "status": "INVALID_EXPIRY",
-                    "available_expiries": [
-                        expiry_map[d] for d in available
-                    ],
+                    "symbol": "NIFTY",
+                    "available_expiries": [expiry_map[d] for d in available_days],
                     "live": False,
                     "trading_signal_allowed": False,
+                    "message": "Requested expiry is not available in Angel instrument master.",
                 }
+            selected_day = requested
         else:
-            selected_date = available[0]
+            selected_day = available_days[0]
 
-        selected_expiry = expiry_map[selected_date]
-
+        selected_expiry = expiry_map[selected_day]
         contracts = []
 
-        for item in instruments:
-            if (
-                item.get("exch_seg") != "NFO"
-                or item.get("name") != "NIFTY"
-                or item.get("instrumenttype") != "OPTIDX"
-                or item.get("expiry") != selected_expiry
-            ):
+        for item in option_rows:
+            if str(item.get("expiry", "")).strip().upper() != selected_expiry:
                 continue
 
-            try:
-                strike = float(item["strike"]) / 100
-                lot_size = int(item.get("lotsize", 0))
-            except (ValueError, TypeError, KeyError):
-                continue
-
-            option_type = item.get("symbol", "")[-2:]
-
+            symbol_text = str(item.get("symbol", "")).strip().upper()
+            option_type = symbol_text[-2:]
             if option_type not in ("CE", "PE"):
                 continue
 
+            token = str(item.get("token", "")).strip()
+            strike_raw = _number(item.get("strike"))
+            lot_size_raw = _number(item.get("lotsize"))
+
+            if not token or strike_raw is None or strike_raw <= 0:
+                continue
+
+            # Angel instrument master stores option strikes in paise.
+            strike = strike_raw / 100.0
+            lot_size = int(lot_size_raw) if lot_size_raw and lot_size_raw > 0 else None
+
             contracts.append({
-                "token": str(item["token"]),
-                "symbol": item["symbol"],
+                "token": token,
+                "symbol": symbol_text,
                 "strike": strike,
                 "option_type": option_type,
                 "expiry": selected_expiry,
                 "lot_size": lot_size,
+                "exchange": "NFO",
             })
 
-        strikes = sorted({
-            contract["strike"]
-            for contract in contracts
-        })
-
+        strikes = sorted({item["strike"] for item in contracts})
         if not strikes:
-            raise ValueError("No option strikes found")
+            raise ValueError("No valid NIFTY option strikes found for selected expiry")
 
-        atm_index = min(
-            range(len(strikes)),
-            key=lambda index: abs(strikes[index] - spot),
+        atm_index = min(range(len(strikes)), key=lambda i: abs(strikes[i] - spot_value))
+        selected_strikes = set(
+            strikes[max(0, atm_index - strike_count):
+                    min(len(strikes), atm_index + strike_count + 1)]
         )
-
-        start = max(0, atm_index - strike_count)
-        end = min(
-            len(strikes),
-            atm_index + strike_count + 1,
-        )
-
-        selected_strikes = set(strikes[start:end])
-
         selected_contracts = [
-            contract
-            for contract in contracts
-            if contract["strike"] in selected_strikes
+            item for item in contracts if item["strike"] in selected_strikes
         ]
+        selected_contracts.sort(
+            key=lambda item: (item["strike"], item["option_type"])
+        )
 
-        if not selected_contracts:
-            raise ValueError("No matching contracts found")
-
-        tokens = list(dict.fromkeys(
-            contract["token"]
-            for contract in selected_contracts
-        ))
+        tokens = list(dict.fromkeys(item["token"] for item in selected_contracts))
+        if not tokens:
+            raise ValueError("No option tokens available for WebSocket subscription")
 
         return {
             "status": "SUCCESS",
             "symbol": "NIFTY",
             "expiry": selected_expiry,
-            "spot": spot,
+            "spot": spot_value,
             "atm_strike": strikes[atm_index],
             "strike_count": len(selected_strikes),
-            "contract_count": len(selected_contracts),
             "contracts": selected_contracts,
+            "contract_count": len(selected_contracts),
             "websocket_subscription": {
                 "mode": 3,
-                "tokenList": [{
-                    "exchangeType": 2,
-                    "tokens": tokens,
-                }],
+                "tokenList": [{"exchangeType": 2, "tokens": tokens}],
             },
             "source": "Angel One Instrument Master",
             "live": False,
             "trading_signal_allowed": False,
+            "note": "Contracts are instrument-master metadata; quotes are not live until fresh WebSocket ticks arrive.",
         }
 
     except Exception as error:
         return {
             "status": "UNAVAILABLE",
+            "symbol": "NIFTY",
             "live": False,
             "trading_signal_allowed": False,
             "message": str(error),
         }
 
 
-def start_nifty_option_websocket(
-    smart_api,
-    contracts_result,
-):
-    global _option_ws
-    global _ws_thread
-    global _ws_started
-    global _ws_status
-    global _subscribed_tokens
-    global _active_contracts
-    global _baseline_date
-
-    if _ws_started:
-        return {
-            "status": _ws_status,
-            "message": "Option WebSocket already started.",
-        }
-
-    if contracts_result.get("status") != "SUCCESS":
-        return {
-            "status": "ERROR",
-            "message": "Valid option contracts are required.",
-        }
-
-    jwt_token = getattr(smart_api, "jwt_token", None)
-    feed_token = getattr(smart_api, "feed_token", None)
-    api_key = getattr(smart_api, "api_key", None)
-    client_code = getattr(smart_api, "client_code", None)
-
-    if not all([
-        jwt_token,
-        feed_token,
-        api_key,
-        client_code,
-    ]):
-        return {
-            "status": "ERROR",
-            "message": "Angel One session details unavailable.",
-        }
-
+def parse_exchange_timestamp(value):
+    """Parse Angel exchange timestamp (normally epoch milliseconds)."""
     try:
-        subscription = contracts_result[
-            "websocket_subscription"
-        ]
+        if value is None or value == "":
+            return None
 
-        _active_contracts = {
-            str(item["token"]): item
-            for item in contracts_result.get("contracts", [])
-            if item.get("token")
-        }
+        if isinstance(value, str) and any(ch in value for ch in ("-", "T", ":")):
+            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=IST)
+            return parsed.astimezone(IST)
 
-        _subscribed_tokens = set(_active_contracts)
+        timestamp = float(value)
+        if not math.isfinite(timestamp) or timestamp <= 0:
+            return None
 
-        if not _subscribed_tokens:
+        # Epoch milliseconds are currently the usual SmartAPI WS format.
+        if timestamp > 100_000_000_000:
+            timestamp /= 1000.0
+        elif timestamp < 1_000_000_000:
+            return None
+
+        return datetime.fromtimestamp(timestamp, tz=IST)
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
+
+
+def validate_exchange_timestamp(value, current_time=None, max_age_seconds=DEFAULT_MAX_AGE_SECONDS):
+    current_time = current_time or now_ist()
+    exchange_time = parse_exchange_timestamp(value)
+    if exchange_time is None:
+        return False
+    age = (current_time - exchange_time).total_seconds()
+    return -FUTURE_TOLERANCE_SECONDS <= age <= max_age_seconds
+
+
+def _quote_is_fresh(quote, current_time, max_age_seconds):
+    try:
+        received_at = datetime.fromisoformat(str(quote["received_at"]))
+        if received_at.tzinfo is None:
+            received_at = received_at.replace(tzinfo=IST)
+        received_at = received_at.astimezone(IST)
+
+        received_age = (current_time - received_at).total_seconds()
+        exchange_time = parse_exchange_timestamp(quote.get("exchange_timestamp"))
+        if exchange_time is None:
+            return False, None, None
+
+        exchange_age = (current_time - exchange_time).total_seconds()
+        received_ok = 0 <= received_age <= max_age_seconds
+        exchange_ok = -FUTURE_TOLERANCE_SECONDS <= exchange_age <= max_age_seconds
+
+        if not (received_ok and exchange_ok):
+            return False, exchange_time, exchange_age
+
+        return True, exchange_time, exchange_age
+    except (ValueError, TypeError, KeyError, OverflowError):
+        return False, None, None
+
+
+def start_nifty_option_websocket(smart_api, contracts_result):
+    """Start one SmartAPI WebSocket V2 subscription for selected NIFTY options."""
+    global _option_ws, _ws_thread, _ws_started, _ws_status
+    global _subscribed_tokens, _active_contracts, _baseline_date
+
+    with _ws_lock:
+        if _ws_started:
+            return {
+                "status": _ws_status,
+                "message": "Option WebSocket is already started.",
+            }
+
+        if not isinstance(contracts_result, dict) or contracts_result.get("status") != "SUCCESS":
             return {
                 "status": "ERROR",
-                "message": "No option tokens available.",
+                "message": "A successful option-contract response is required.",
+            }
+
+        jwt_token = getattr(smart_api, "jwt_token", None)
+        feed_token = getattr(smart_api, "feed_token", None)
+        api_key = getattr(smart_api, "api_key", None)
+        client_code = getattr(smart_api, "client_code", None)
+
+        if not all((jwt_token, feed_token, api_key, client_code)):
+            return {
+                "status": "ERROR",
+                "message": "Angel One session details are missing; reconnect SmartAPI.",
+            }
+
+        subscription = contracts_result.get("websocket_subscription") or {}
+        token_list = subscription.get("tokenList")
+        mode = subscription.get("mode", 3)
+
+        _active_contracts = {
+            str(item.get("token")): item
+            for item in contracts_result.get("contracts", [])
+            if isinstance(item, dict) and item.get("token")
+        }
+        _subscribed_tokens = set(_active_contracts)
+
+        if not _subscribed_tokens or not isinstance(token_list, list) or not token_list:
+            _active_contracts = {}
+            _subscribed_tokens = set()
+            return {
+                "status": "ERROR",
+                "message": "No valid option tokens are available for subscription.",
             }
 
         with _quote_lock:
             _option_quotes.clear()
             _oi_baselines.clear()
-            _baseline_date = None
+            _baseline_date = now_ist().date()
 
-        _option_ws = SmartWebSocketV2(
-            jwt_token,
-            api_key,
-            client_code,
-            feed_token,
-        )
+        try:
+            _option_ws = SmartWebSocketV2(
+                jwt_token,
+                api_key,
+                client_code,
+                feed_token,
+            )
 
-        def on_open(wsapp):
-            global _ws_status
+            def on_open(wsapp):
+                global _ws_status
+                try:
+                    _option_ws.subscribe(
+                        "nifty-options",
+                        mode,
+                        token_list,
+                    )
+                    _ws_status = "CONNECTED_SUBSCRIBED"
+                except Exception as exc:
+                    _ws_status = "SUBSCRIPTION_ERROR"
 
-            try:
-                _option_ws.subscribe(
-                    "nifty-options",
-                    subscription["mode"],
-                    subscription["tokenList"],
-                )
-                _ws_status = "CONNECTED_SUBSCRIBED"
+            def on_data(wsapp, message):
+                global _ws_status, _baseline_date
 
-            except Exception:
-                _ws_status = "SUBSCRIPTION_ERROR"
-
-        def on_data(wsapp, message):
-            global _ws_status
-            global _baseline_date
-
-            if not isinstance(message, dict):
-                return
-
-            token = str(message.get("token", ""))
-
-            if token not in _subscribed_tokens:
-                return
-
-            try:
-                raw_ltp = int(
-                    message.get("last_traded_price", 0)
-                )
-
-                open_interest = int(
-                    message.get("open_interest", 0)
-                )
-
-                volume = int(
-                    message.get("volume_trade_for_the_day", 0)
-                )
-
-                exchange_timestamp = int(
-                    message.get("exchange_timestamp", 0)
-                )
-
-                if raw_ltp <= 0:
+                if not isinstance(message, dict):
                     return
 
-                if open_interest <= 0 or volume < 0:
+                token = str(message.get("token", "")).strip()
+                if token not in _subscribed_tokens:
+                    return
+
+                raw_ltp = _number(message.get("last_traded_price"))
+                oi_value = _number(message.get("open_interest"))
+                volume_value = _number(message.get("volume_trade_for_the_day"))
+                exchange_timestamp = message.get("exchange_timestamp")
+
+                if raw_ltp is None or raw_ltp <= 0:
+                    return
+                if oi_value is None or oi_value < 0:
+                    return
+                if volume_value is None or volume_value < 0:
                     return
 
                 current_time = now_ist()
+                exchange_time = parse_exchange_timestamp(exchange_timestamp)
+                if exchange_time is None:
+                    return
+
+                exchange_age = (current_time - exchange_time).total_seconds()
+                if not (-FUTURE_TOLERANCE_SECONDS <= exchange_age <= DEFAULT_MAX_AGE_SECONDS):
+                    return
+
+                # SmartAPI prices are conventionally supplied in paise.
+                ltp_rupees = raw_ltp / 100.0
+                if not math.isfinite(ltp_rupees) or ltp_rupees <= 0:
+                    return
+
+                open_interest = int(oi_value)
+                volume = int(volume_value)
                 today = current_time.date()
 
-                # Existing feed conversion assumption.
-                ltp_rupees = raw_ltp / 100.0
-
-                oi_change = None
-                oi_change_percent = None
-                baseline_oi = None
-                baseline_at = None
-
-                oi_change_status = "BASELINE_NOT_CAPTURED"
-
                 with _quote_lock:
-
-                    # Reset baseline on a new IST date.
                     if _baseline_date != today:
                         _oi_baselines.clear()
                         _baseline_date = today
 
-                    market_open = time(9, 15)
-                    market_close = time(15, 30)
-
-                    # Capture first received OI during market hours.
-                    if (
-                        market_open <= current_time.time()
-                        <= market_close
-                    ):
+                    # First valid OI received during market hours is a process
+                    # baseline, NOT the official 09:15 opening OI.
+                    if time(9, 15) <= current_time.time() <= time(15, 30):
                         if token not in _oi_baselines:
                             _oi_baselines[token] = {
                                 "open_interest": open_interest,
@@ -358,243 +422,179 @@ def start_nifty_option_websocket(
                             }
 
                     baseline = _oi_baselines.get(token)
+                    baseline_oi = baseline.get("open_interest") if baseline else None
+                    baseline_at = baseline.get("captured_at") if baseline else None
+                    oi_change = (
+                        open_interest - baseline_oi
+                        if baseline_oi is not None else None
+                    )
+                    oi_change_percent = (
+                        (oi_change / baseline_oi) * 100.0
+                        if baseline_oi else None
+                    )
 
-                    if baseline:
-                        baseline_oi = baseline["open_interest"]
-                        baseline_at = baseline["captured_at"]
-
-                        oi_change = (
-                            open_interest - baseline_oi
-                        )
-
-                        if baseline_oi > 0:
-                            oi_change_percent = (
-                                oi_change / baseline_oi
-                            ) * 100.0
-
-                        if open_interest == baseline_oi:
-                            oi_change_status = "BASELINE_CAPTURED"
-                        else:
-                            oi_change_status = "CALCULATED_SINCE_CAPTURE"
+                    if baseline_oi is None:
+                        change_status = "BASELINE_NOT_CAPTURED"
+                    elif oi_change == 0:
+                        change_status = "BASELINE_CAPTURED"
+                    else:
+                        change_status = "CALCULATED_SINCE_CAPTURE"
 
                     contract = _active_contracts.get(token, {})
-
-                    quote = {
+                    _option_quotes[token] = {
                         "token": token,
                         "symbol": contract.get("symbol"),
                         "strike": contract.get("strike"),
                         "option_type": contract.get("option_type"),
                         "expiry": contract.get("expiry"),
                         "lot_size": contract.get("lot_size"),
-
                         "ltp": ltp_rupees,
                         "open_interest": open_interest,
                         "volume": volume,
-
                         "baseline_oi": baseline_oi,
                         "baseline_at": baseline_at,
                         "oi_change": oi_change,
                         "oi_change_percent": oi_change_percent,
-                        "oi_change_status": oi_change_status,
-
+                        "oi_change_status": change_status,
                         "exchange_timestamp": exchange_timestamp,
+                        "exchange_timestamp_ist": exchange_time.isoformat(),
                         "received_at": current_time.isoformat(),
                     }
 
-                    _option_quotes[token] = quote
-
                 _ws_status = "RECEIVING_DATA"
 
-            except (
-                ValueError,
-                TypeError,
-                OverflowError,
-            ):
-                return
+            def on_error(wsapp, error):
+                global _ws_status, _ws_started
+                _ws_status = "ERROR"
+                _ws_started = False
 
-        def on_error(wsapp, error):
-            global _ws_status
-            global _ws_started
+            def on_close(wsapp):
+                global _ws_status, _ws_started
+                _ws_status = "CLOSED"
+                _ws_started = False
 
+            _option_ws.on_open = on_open
+            _option_ws.on_data = on_data
+            _option_ws.on_error = on_error
+            _option_ws.on_close = on_close
+
+            _ws_status = "CONNECTING"
+            _ws_started = True
+            _ws_thread = threading.Thread(
+                target=_option_ws.connect,
+                name="nifty-option-websocket",
+                daemon=True,
+            )
+            _ws_thread.start()
+
+            return {
+                "status": "CONNECTING",
+                "message": "NIFTY option WebSocket connection has been started.",
+            }
+
+        except Exception as error:
             _ws_status = "ERROR"
             _ws_started = False
-
-        def on_close(wsapp):
-            global _ws_status
-            global _ws_started
-
-            _ws_status = "CLOSED"
-            _ws_started = False
-
-        _option_ws.on_open = on_open
-        _option_ws.on_data = on_data
-        _option_ws.on_error = on_error
-        _option_ws.on_close = on_close
-
-        _ws_status = "CONNECTING"
-        _ws_started = True
-
-        _ws_thread = threading.Thread(
-            target=_option_ws.connect,
-            daemon=True,
-        )
-
-        _ws_thread.start()
-
-        return {
-            "status": "CONNECTING",
-            "message": "Option WebSocket connection started.",
-        }
-
-    except Exception as error:
-        _ws_status = "ERROR"
-        _ws_started = False
-
-        return {
-            "status": "ERROR",
-            "message": str(error),
-        }
+            _option_ws = None
+            return {
+                "status": "ERROR",
+                "message": str(error),
+            }
 
 
-def get_live_option_quotes(max_age_seconds=180):
+def get_live_option_quotes(max_age_seconds=DEFAULT_MAX_AGE_SECONDS):
+    """Return only quotes passing BOTH receive-time and exchange-time checks."""
+    try:
+        max_age_seconds = int(max_age_seconds)
+    except (TypeError, ValueError):
+        max_age_seconds = DEFAULT_MAX_AGE_SECONDS
+    max_age_seconds = max(1, min(max_age_seconds, 900))
+
     current_time = now_ist()
-
     with _quote_lock:
-        all_quotes = list(_option_quotes.values())
+        all_quotes = [dict(item) for item in _option_quotes.values()]
 
     fresh_quotes = []
-
     for quote in all_quotes:
-        try:
-            received_at = datetime.fromisoformat(
-                quote["received_at"]
-            )
-
-            age = (
-                current_time - received_at
-            ).total_seconds()
-
-            if 0 <= age <= max_age_seconds:
-                fresh_quotes.append(quote)
-
-        except (
-            ValueError,
-            TypeError,
-            KeyError,
-        ):
+        fresh, exchange_time, exchange_age = _quote_is_fresh(
+            quote, current_time, max_age_seconds
+        )
+        if not fresh:
             continue
 
-    is_live = (
-        _ws_status == "RECEIVING_DATA"
-        and len(fresh_quotes) > 0
-    )
+        quote["exchange_timestamp_ist"] = exchange_time.isoformat()
+        quote["exchange_age_seconds"] = round(max(0.0, exchange_age), 2)
+        fresh_quotes.append(quote)
 
+    fresh_quotes.sort(key=lambda item: (item.get("strike") or 0, item.get("option_type") or ""))
+
+    is_live = _ws_status == "RECEIVING_DATA" and bool(fresh_quotes)
     baseline_count = sum(
-        1 for quote in fresh_quotes
-        if quote.get("baseline_oi") is not None
+        1 for quote in fresh_quotes if quote.get("baseline_oi") is not None
     )
 
     return {
-        "status": (
-            "RECEIVING_DATA"
-            if is_live
-            else _ws_status
-        ),
+        "status": "RECEIVING_DATA" if is_live else _ws_status,
         "symbol": "NIFTY",
         "quote_count": len(fresh_quotes),
         "baseline_count": baseline_count,
         "quotes": fresh_quotes,
         "live": is_live,
-
-        # Trading signals remain disabled pending validation.
         "trading_signal_allowed": False,
-
         "oi_change_basis": (
-            "Change from the first valid OI captured during "
-            "the current trading session, not official 9:15 OI."
+            "Change from the first valid OI captured by this running process "
+            "during market hours; this is not official 09:15 opening OI."
         ),
-
         "updated_at": current_time.isoformat(),
-
         "note": (
-            "OI baseline is stored in RAM and resets after "
-            "a Render restart. PCR, IV, Max Pain and trading "
-            "signals remain disabled until independently verified."
+            "A quote must pass both exchange-timestamp and server-receive-time "
+            "freshness checks. OI baseline is in RAM and resets after a process "
+            "restart. No trade order is placed and trading signals remain disabled."
         ),
     }
+
+
 def get_nifty_futures_contract(expiry=None):
-    """
-    Angel One Instrument Master se nearest
-    NIFTY Futures contract find karta hai.
-    """
-
+    """Find the nearest valid NIFTY index-futures contract."""
     try:
-        response = requests.get(
-            MASTER_URL,
-            timeout=40,
-            headers={
-                "User-Agent": "Mozilla/5.0",
-                "Accept": "application/json",
-            },
-        )
-        response.raise_for_status()
-
-        instruments = response.json()
+        instruments = _get_instrument_master()
         today = now_ist().date()
-
         futures = []
 
-        for item in instruments:
-            if (
-                item.get("exch_seg") != "NFO"
-                or item.get("name") != "NIFTY"
-                or item.get("instrumenttype") != "FUTIDX"
-            ):
+        for item in _base_nifty_instruments(instruments, "FUTIDX"):
+            expiry_text = str(item.get("expiry", "")).strip().upper()
+            expiry_day = _expiry_date(expiry_text)
+            if not expiry_day or expiry_day < today:
+                continue
+            if expiry and expiry_text != str(expiry).strip().upper():
                 continue
 
-            expiry_text = item.get("expiry", "")
-
-            try:
-                expiry_date = datetime.strptime(
-                    expiry_text,
-                    "%d%b%Y",
-                ).date()
-            except (ValueError, TypeError):
-                continue
-
-            if expiry_date < today:
+            token = str(item.get("token", "")).strip()
+            symbol_text = str(item.get("symbol", "")).strip()
+            lot_size_raw = _number(item.get("lotsize"))
+            if not token or not symbol_text:
                 continue
 
             futures.append({
-                "token": str(item.get("token", "")),
-                "symbol": item.get("symbol"),
-                "name": item.get("name"),
-                "exchange": item.get("exch_seg"),
+                "token": token,
+                "symbol": symbol_text,
+                "name": "NIFTY",
+                "exchange": "NFO",
                 "expiry": expiry_text,
-                "expiry_date": expiry_date,
-                "lot_size": int(item.get("lotsize", 0)),
+                "expiry_date": expiry_day,
+                "lot_size": int(lot_size_raw) if lot_size_raw and lot_size_raw > 0 else None,
             })
-
-        if expiry:
-            futures = [
-                item for item in futures
-                if item["expiry"] == expiry
-            ]
 
         if not futures:
             return {
                 "status": "UNAVAILABLE",
-                "message": "NIFTY Futures contract not found.",
+                "message": "NIFTY Futures contract not found for the requested expiry.",
                 "live": False,
                 "trading_signal_allowed": False,
             }
 
-        futures.sort(
-            key=lambda item: item["expiry_date"]
-        )
-
+        futures.sort(key=lambda item: item["expiry_date"])
         selected = futures[0]
-
         return {
             "status": "SUCCESS",
             "symbol": "NIFTY",
@@ -616,19 +616,22 @@ def get_nifty_futures_contract(expiry=None):
             "live": False,
             "trading_signal_allowed": False,
         }
+
+
 def get_nifty_option_greeks(smart_api, expiry):
-    """
-    Angel One se NIFTY ke strike-wise Option Greeks aur IV.
-    """
+    """Fetch NIFTY expiry-wise IV and Greeks from Angel SmartAPI."""
+    expiry_text = str(expiry or "").strip().upper()
 
     try:
-        expiry = str(expiry).strip().upper()
+        if _expiry_date(expiry_text) is None:
+            raise ValueError("Expiry must use DDMMMYYYY format, e.g. 31DEC2026")
 
-        datetime.strptime(expiry, "%d%b%Y")
+        if smart_api is None or not callable(getattr(smart_api, "optionGreek", None)):
+            raise ValueError("Angel SmartAPI optionGreek method is unavailable")
 
         response = smart_api.optionGreek({
             "name": "NIFTY",
-            "expirydate": expiry,
+            "expirydate": expiry_text,
         })
 
         if not isinstance(response, dict):
@@ -638,73 +641,71 @@ def get_nifty_option_greeks(smart_api, expiry):
             return {
                 "status": "UNAVAILABLE",
                 "symbol": "NIFTY",
-                "expiry": expiry,
+                "expiry": expiry_text,
                 "live": False,
                 "trading_signal_allowed": False,
-                "message": response.get("message", "Angel One API failed"),
+                "message": response.get("message") or "Angel One Option Greeks API failed",
             }
 
         rows = response.get("data") or []
-
         if not isinstance(rows, list) or not rows:
             return {
                 "status": "UNAVAILABLE",
                 "symbol": "NIFTY",
-                "expiry": expiry,
+                "expiry": expiry_text,
                 "live": False,
                 "trading_signal_allowed": False,
                 "message": "Option Greeks data unavailable",
             }
 
         greeks = []
-
         for row in rows:
-            try:
-                strike = float(row["strikePrice"])
-                iv = float(row["impliedVolatility"])
-
-                if strike <= 0 or iv < 0:
-                    continue
-
-                option_type = str(row.get("optionType", "")).upper()
-
-                if option_type not in ("CE", "PE"):
-                    continue
-
-                greeks.append({
-                    "strike": strike,
-                    "option_type": option_type,
-                    "iv": iv,
-                    "delta": float(row.get("delta", 0)),
-                    "gamma": float(row.get("gamma", 0)),
-                    "theta": float(row.get("theta", 0)),
-                    "vega": float(row.get("vega", 0)),
-                    "trade_volume": float(row.get("tradeVolume", 0)),
-                })
-
-            except (ValueError, TypeError, KeyError):
+            if not isinstance(row, dict):
                 continue
 
+            strike = _number(row.get("strikePrice"))
+            iv = _number(row.get("impliedVolatility"))
+            option_type = str(row.get("optionType", "")).strip().upper()
+            if strike is None or strike <= 0 or iv is None or iv < 0:
+                continue
+            if option_type not in ("CE", "PE"):
+                continue
+
+            greeks.append({
+                "strike": strike,
+                "option_type": option_type,
+                "iv": iv,
+                "delta": _number(row.get("delta")),
+                "gamma": _number(row.get("gamma")),
+                "theta": _number(row.get("theta")),
+                "vega": _number(row.get("vega")),
+                "trade_volume": _number(row.get("tradeVolume")),
+            })
+
         if not greeks:
-            raise ValueError("No valid NIFTY Greeks records")
+            raise ValueError("No valid NIFTY Greeks records in Angel response")
 
         return {
             "status": "SUCCESS",
             "symbol": "NIFTY",
-            "expiry": expiry,
+            "expiry": expiry_text,
             "count": len(greeks),
             "greeks": greeks,
             "source": "Angel One Option Greeks API",
             "live": False,
             "trading_signal_allowed": False,
-            "note": "IV and Greeks data received. Freshness and market-time validation pending.",
+            "note": (
+                "Angel Greeks response parsed successfully. This endpoint does "
+                "not independently prove quote freshness; treat it as reference "
+                "data, not a verified live trade trigger."
+            ),
         }
 
     except Exception as error:
         return {
             "status": "UNAVAILABLE",
             "symbol": "NIFTY",
-            "expiry": expiry,
+            "expiry": expiry_text or None,
             "live": False,
             "trading_signal_allowed": False,
             "message": str(error),
