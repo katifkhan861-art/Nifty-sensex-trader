@@ -182,7 +182,7 @@ def get_quote_freshness(data, current_time=None):
             "age_seconds": round(age, 2),
             "fresh": False,
         }
-
+        
     # Treat a small future timestamp as zero seconds old.
     if age < 0:
         age = 0
