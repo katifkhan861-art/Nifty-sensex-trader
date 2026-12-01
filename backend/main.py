@@ -1581,9 +1581,7 @@ def option_chain_api(
         result["trading_signal_allowed"] = False
         return result
 
-    result["trading_signal_allowed"] = bool(
-        result.get("live", False)
-    )
+    result["trading_signal_allowed"] = False
 
     return result
 # =========================================================
