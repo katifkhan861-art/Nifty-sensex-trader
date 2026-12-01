@@ -45,7 +45,7 @@ TIMEFRAME_LABELS = {
 }
 
 QUOTE_MAX_AGE_SECONDS = 180
-
+QUOTE_FUTURE_TOLERANCE_SECONDS = 60
 MOOD_HISTORY = {}
 ALERT_STATE = {}
 # ANALYSIS CACHE
@@ -161,11 +161,8 @@ def get_quote_freshness(data, current_time=None):
 
     quote_time = extract_quote_timestamp(data)
 
-    # Some broker responses keep timestamp inside data.
     if quote_time is None and isinstance(data, dict):
-        quote_time = extract_quote_timestamp(
-            data.get("data")
-        )
+        quote_time = extract_quote_timestamp(data.get("data"))
 
     if quote_time is None:
         return {
@@ -177,13 +174,18 @@ def get_quote_freshness(data, current_time=None):
 
     age = (current_time - quote_time).total_seconds()
 
-    if age < 0:
+    # Small clock difference between Angel and Render is tolerated.
+    if age < -QUOTE_FUTURE_TOLERANCE_SECONDS:
         return {
             "status": "INVALID_TIMESTAMP",
             "timestamp": quote_time.isoformat(),
             "age_seconds": round(age, 2),
             "fresh": False,
         }
+
+    # Treat a small future timestamp as zero seconds old.
+    if age < 0:
+        age = 0
 
     fresh = age <= QUOTE_MAX_AGE_SECONDS
 
@@ -193,7 +195,6 @@ def get_quote_freshness(data, current_time=None):
         "age_seconds": round(age, 2),
         "fresh": fresh,
     }
-
 
 def get_quote_snapshot(symbol, current_time=None):
     current_time = current_time or now_ist()
