@@ -1,18 +1,28 @@
-
 from datetime import datetime, timezone
+import math
 
 
 def _number(value):
-    """Safely convert values to float."""
+    """Safely convert a value to a finite float."""
     try:
-        return float(value)
-    except (TypeError, ValueError):
+        if value is None or value == "":
+            return 0.0
+
+        number = float(value)
+
+        if not math.isfinite(number):
+            return 0.0
+
+        return number
+
+    except (TypeError, ValueError, OverflowError):
         return 0.0
 
 
 def _normalise_expiry(value):
     if value is None:
         return ""
+
     return "".join(
         char for char in str(value).upper()
         if char.isalnum()
@@ -30,7 +40,11 @@ def _get_rows():
             return result
 
         if isinstance(result, dict):
-            rows = result.get("data", result.get("quotes", []))
+            rows = result.get("quotes")
+
+            if not isinstance(rows, list):
+                rows = result.get("data", [])
+
             if isinstance(rows, list):
                 return rows
 
@@ -63,14 +77,18 @@ def get_option_chain(symbol="NIFTY", expiry=None):
             "live": False,
             "trading_signal_allowed": False,
             "message": "No fresh Angel One option quotes received.",
-            "note": "PCR, IV and Max Pain are not available without fresh data."
+            "PCR": None,
+            "max_pain": None,
+            "note": "PCR, IV and Max Pain are unavailable without fresh data."
         }
 
     if expiry:
         wanted_expiry = _normalise_expiry(expiry)
+
         rows = [
             row for row in rows
-            if _normalise_expiry(row.get("expiry")) == wanted_expiry
+            if isinstance(row, dict)
+            and _normalise_expiry(row.get("expiry")) == wanted_expiry
         ]
 
     if not rows:
@@ -80,16 +98,21 @@ def get_option_chain(symbol="NIFTY", expiry=None):
             "expiry": expiry,
             "live": False,
             "trading_signal_allowed": False,
-            "message": "No fresh option quotes found for the requested expiry."
+            "message": "No fresh option quotes found for the requested expiry.",
+            "PCR": None,
+            "max_pain": None
         }
 
     strikes = {}
+    valid_quote_count = 0
+    oi_record_count = 0
 
     for row in rows:
         if not isinstance(row, dict):
             continue
 
         strike = _number(row.get("strike"))
+
         option_type = str(
             row.get("option_type", "")
         ).upper().strip()
@@ -99,10 +122,14 @@ def get_option_chain(symbol="NIFTY", expiry=None):
 
         if option_type in ("CALL", "CE"):
             option_type = "CE"
+
         elif option_type in ("PUT", "PE"):
             option_type = "PE"
+
         else:
             continue
+
+        valid_quote_count += 1
 
         if strike not in strikes:
             strikes[strike] = {
@@ -115,12 +142,31 @@ def get_option_chain(symbol="NIFTY", expiry=None):
                 "PE_volume": 0
             }
 
-        oi = max(0, _number(row.get("oi")))
-        oi_change = _number(row.get("oi_change"))
-        volume = max(0, _number(row.get("volume")))
+        # Angel One WebSocket uses open_interest.
+        # Older data formats may use oi.
+        raw_oi = row.get("open_interest")
+
+        if raw_oi is None:
+            raw_oi = row.get("oi")
+
+        oi = max(0, _number(raw_oi))
+
+        oi_change = _number(
+            row.get("oi_change")
+        )
+
+        volume = max(
+            0,
+            _number(row.get("volume"))
+        )
+
+        if oi > 0:
+            oi_record_count += 1
 
         strikes[strike][f"{option_type}_OI"] += oi
+
         strikes[strike][f"{option_type}_OI_change"] += oi_change
+
         strikes[strike][f"{option_type}_volume"] += volume
 
     if not strikes:
@@ -130,7 +176,9 @@ def get_option_chain(symbol="NIFTY", expiry=None):
             "expiry": expiry,
             "live": False,
             "trading_signal_allowed": False,
-            "message": "Option quote data has no valid strike/OI records."
+            "message": "No valid option strike records received.",
+            "PCR": None,
+            "max_pain": None
         }
 
     chain = [
@@ -138,70 +186,127 @@ def get_option_chain(symbol="NIFTY", expiry=None):
         for strike in sorted(strikes)
     ]
 
-    total_ce_oi = sum(item["CE_OI"] for item in chain)
-    total_pe_oi = sum(item["PE_OI"] for item in chain)
-
-    total_ce_change = sum(item["CE_OI_change"] for item in chain)
-    total_pe_change = sum(item["PE_OI_change"] for item in chain)
-
-    total_ce_volume = sum(item["CE_volume"] for item in chain)
-    total_pe_volume = sum(item["PE_volume"] for item in chain)
-
-    pcr = (
-        round(total_pe_oi / total_ce_oi, 4)
-        if total_ce_oi > 0 else None
+    total_ce_oi = sum(
+        item["CE_OI"] for item in chain
     )
 
-    # Calculate approximate Max Pain from available OI.
+    total_pe_oi = sum(
+        item["PE_OI"] for item in chain
+    )
+
+    total_ce_change = sum(
+        item["CE_OI_change"] for item in chain
+    )
+
+    total_pe_change = sum(
+        item["PE_OI_change"] for item in chain
+    )
+
+    total_ce_volume = sum(
+        item["CE_volume"] for item in chain
+    )
+
+    total_pe_volume = sum(
+        item["PE_volume"] for item in chain
+    )
+
+    # Do not calculate PCR from missing or zero OI.
+    pcr = None
+
+    if oi_record_count > 0 and total_ce_oi > 0:
+        pcr = round(
+            total_pe_oi / total_ce_oi,
+            4
+        )
+
+    # Max Pain is calculated only when actual OI exists.
     max_pain = None
     minimum_payout = None
 
-    for settlement_price in sorted(strikes):
-        payout = 0
+    if oi_record_count > 0:
 
-        for item in chain:
-            strike = item["strike"]
+        for settlement_price in sorted(strikes):
+            payout = 0
 
-            call_intrinsic = max(settlement_price - strike, 0)
-            put_intrinsic = max(strike - settlement_price, 0)
+            for item in chain:
+                strike = item["strike"]
 
-            payout += item["CE_OI"] * call_intrinsic
-            payout += item["PE_OI"] * put_intrinsic
+                call_intrinsic = max(
+                    settlement_price - strike,
+                    0
+                )
 
-        if minimum_payout is None or payout < minimum_payout:
-            minimum_payout = payout
-            max_pain = settlement_price
+                put_intrinsic = max(
+                    strike - settlement_price,
+                    0
+                )
+
+                payout += (
+                    item["CE_OI"] * call_intrinsic
+                )
+
+                payout += (
+                    item["PE_OI"] * put_intrinsic
+                )
+
+            if (
+                minimum_payout is None
+                or payout < minimum_payout
+            ):
+                minimum_payout = payout
+                max_pain = settlement_price
 
     detected_expiries = sorted({
         str(row.get("expiry"))
         for row in rows
-        if row.get("expiry")
+        if isinstance(row, dict) and row.get("expiry")
     })
 
     return {
         "status": "SUCCESS",
         "symbol": symbol,
+
         "expiry": expiry or (
-            detected_expiries[0] if detected_expiries else None
+            detected_expiries[0]
+            if detected_expiries
+            else None
         ),
+
         "live": True,
+
+        # Option-chain data alone must never authorize a trade.
         "trading_signal_allowed": False,
-        "last_updated": datetime.now(timezone.utc).isoformat(),
+
+        "last_updated": datetime.now(
+            timezone.utc
+        ).isoformat(),
+
+        "quote_count": valid_quote_count,
+        "oi_record_count": oi_record_count,
+
         "total_CE_OI": total_ce_oi,
         "total_PE_OI": total_pe_oi,
+
         "total_CE_OI_change": total_ce_change,
         "total_PE_OI_change": total_pe_change,
+
         "total_CE_volume": total_ce_volume,
         "total_PE_volume": total_pe_volume,
+
         "PCR": pcr,
         "max_pain": max_pain,
+
         "option_chain": chain,
+
         "IV": None,
-        "message": "Fresh Angel One option quotes processed.",
+
+        "message": "Angel One option quotes processed.",
+
         "note": (
-            "PCR and Max Pain are estimates from currently received "
-            "WebSocket OI. OI change uses the session baseline, not "
-            "official opening OI. IV is not connected here. "
-            "Trading signals remain disabled until data is validated."
+            "PCR and Max Pain are estimates from received WebSocket OI. "
+            "OI change uses the session baseline, not official opening OI. "
+            "IV is not connected in this module. "
+            "Trading signals remain disabled until all required data "
+            "and option contracts are independently validated."
         )
     }
