@@ -487,25 +487,30 @@ def get_closed_candles(candles, timeframe):
 # TIMEFRAME ANALYSIS
 # =========================================================
 
+
 def analyze_timeframe(symbol, timeframe):
     symbol = normalize_symbol(symbol)
     timeframe = validate_timeframe(timeframe)
 
-    candles = get_historical_candles(
-        symbol,
-        timeframe,
-    )
+    cache_key = (symbol, timeframe)
+
+    with ANALYSIS_CACHE_LOCK:
+        cached = ANALYSIS_CACHE.get(cache_key)
+
+        if cached:
+            age = time_module.monotonic() - cached["saved_at"]
+
+            if age < ANALYSIS_CACHE_TTL[timeframe]:
+                return cached["data"].copy()
+
+    candles = get_historical_candles(symbol, timeframe)
 
     if not candles:
         raise RuntimeError(
             f"No historical candles available for {symbol} {timeframe}"
         )
 
-    candles = get_closed_candles(
-        candles,
-        timeframe,
-    )
-
+    candles = get_closed_candles(candles, timeframe)
     indicators = calculate_indicators(candles)
 
     if not isinstance(indicators, dict):
@@ -515,22 +520,14 @@ def analyze_timeframe(symbol, timeframe):
         raise RuntimeError(indicators["error"])
 
     required = [
-        "close",
-        "ema_20",
-        "ema_50",
-        "rsi",
-        "macd",
-        "macd_signal",
-        "atr",
-        "adx",
+        "close", "ema_20", "ema_50", "rsi",
+        "macd", "macd_signal", "atr", "adx",
     ]
 
     values = {}
 
     for field in required:
-        value = safe_number(
-            indicators.get(field)
-        )
+        value = safe_number(indicators.get(field))
 
         if value is None:
             raise RuntimeError(
@@ -565,24 +562,14 @@ def analyze_timeframe(symbol, timeframe):
     if not isinstance(signal, dict):
         raise RuntimeError("Invalid signal response")
 
-    if (
-        price > ema20
-        and ema20 > ema50
-        and macd > macd_signal
-    ):
+    if price > ema20 and ema20 > ema50 and macd > macd_signal:
         direction = "BULLISH"
-
-    elif (
-        price < ema20
-        and ema20 < ema50
-        and macd < macd_signal
-    ):
+    elif price < ema20 and ema20 < ema50 and macd < macd_signal:
         direction = "BEARISH"
-
     else:
         direction = "NEUTRAL"
 
-    return {
+    result = {
         "timeframe": timeframe,
         "direction": direction,
         "price": price,
@@ -599,8 +586,17 @@ def analyze_timeframe(symbol, timeframe):
         "candle_confirmation": "CLOSED_CANDLES_ONLY",
     }
 
+    with ANALYSIS_CACHE_LOCK:
+        ANALYSIS_CACHE[cache_key] = {
+            "saved_at": time_module.monotonic(),
+            "data": result,
+        }
+
+    return result
 
 
+
+# =======================================================
 # PARTICIPANT POSITION SUMMARY
 # =========================================================
 
