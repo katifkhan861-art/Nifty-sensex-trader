@@ -317,12 +317,16 @@ def get_closed_candles(candles, timeframe):
         raise RuntimeError(f"No completed candles available for {timeframe}")
     return closed
 
+
 def get_futures_volume_confirmation(symbol, timeframe, index_candles):
     """
-    Futures volume confirmation using the latest completed candle
-    against the average volume of the previous 20 completed candles.
-    Historical candle data only; not tick-by-tick live volume.
+    Confirm futures volume using the latest common completed candle
+    between index and futures data.
+
+    Uses the matched futures candle and its previous 20 completed
+    futures candles. This is historical candle volume, not tick volume.
     """
+
     result = {
         "status": "UNAVAILABLE",
         "confirmed": False,
@@ -337,10 +341,18 @@ def get_futures_volume_confirmation(symbol, timeframe, index_candles):
     }
 
     try:
+        if timeframe not in ("15m", "1h", "1d"):
+            result["note"] = "Unsupported timeframe."
+            return result
+
         futures_data = get_index_futures_candles(symbol, timeframe)
+
         if not isinstance(futures_data, dict):
             result["note"] = "Invalid futures data response."
             return result
+
+        result["futures_symbol"] = futures_data.get("symbol")
+        result["futures_expiry"] = futures_data.get("expiry")
 
         if futures_data.get("status") != "SUCCESS":
             result["note"] = futures_data.get(
@@ -349,61 +361,162 @@ def get_futures_volume_confirmation(symbol, timeframe, index_candles):
             return result
 
         futures_candles = get_closed_candles(
-            futures_data.get("candles") or [], timeframe
+            futures_data.get("candles") or [],
+            timeframe,
         )
-        closed_index = get_closed_candles(index_candles, timeframe)
 
-        if len(futures_candles) < 21 or len(closed_index) < 1:
+        closed_index = get_closed_candles(
+            index_candles or [],
+            timeframe,
+        )
+
+        if len(futures_candles) < 21:
             result["status"] = "INSUFFICIENT_DATA"
-            result["note"] = "At least 21 completed futures candles are required."
+            result["note"] = (
+                "At least 21 completed futures candles are required."
+            )
             return result
 
-        futures_last = futures_candles[-1]
-        index_last = closed_index[-1]
+        if not closed_index:
+            result["status"] = "INSUFFICIENT_DATA"
+            result["note"] = "No completed index candles available."
+            return result
 
-        futures_time = parse_datetime(futures_last.get("time"))
-        index_time = parse_datetime(index_last.get("time"))
+        def candle_key(candle):
+            candle_time = parse_datetime(candle.get("time"))
 
-        if futures_time is None or index_time is None:
+            if candle_time is None:
+                return None
+
+            if timeframe == "1d":
+                return candle_time.date()
+
+            return candle_time
+
+        # Build timestamp lookup for both candle series.
+        futures_map = {}
+
+        for position, candle in enumerate(futures_candles):
+            key = candle_key(candle)
+
+            if key is not None:
+                futures_map[key] = position
+
+        index_keys = {
+            candle_key(candle)
+            for candle in closed_index
+            if candle_key(candle) is not None
+        }
+
+        common_keys = set(futures_map.keys()) & index_keys
+
+        if not common_keys:
+            result["status"] = "MISALIGNED"
+            result["note"] = (
+                "No common completed candle timestamp found "
+                "between index and futures data."
+            )
+            return result
+
+        # Use the latest common completed candle.
+        matched_key = max(common_keys)
+        matched_position = futures_map[matched_key]
+        matched_candle = futures_candles[matched_position]
+
+        matched_time = parse_datetime(matched_candle.get("time"))
+
+        latest_futures_time = parse_datetime(
+            futures_candles[-1].get("time")
+        )
+        latest_index_time = parse_datetime(
+            closed_index[-1].get("time")
+        )
+
+        if (
+            matched_time is None
+            or latest_futures_time is None
+            or latest_index_time is None
+        ):
             result["status"] = "MISALIGNED"
             result["note"] = "Candle timestamps could not be verified."
             return result
 
+        # Reject stale or excessively delayed data.
         if timeframe == "1d":
-            aligned = futures_time.date() == index_time.date()
-        else:
-            aligned = futures_time == index_time
+            latest_gap_days = abs(
+                (latest_futures_time.date() - latest_index_time.date()).days
+            )
 
-        if not aligned:
-            result["status"] = "MISALIGNED"
+            if latest_gap_days > 3:
+                result["status"] = "MISALIGNED"
+                result["note"] = "Index and futures daily data are too far apart."
+                return result
+        else:
+            interval_seconds = {
+                "15m": 15 * 60,
+                "1h": 60 * 60,
+            }[timeframe]
+
+            latest_gap_seconds = abs(
+                (latest_futures_time - latest_index_time).total_seconds()
+            )
+
+            if latest_gap_seconds > interval_seconds:
+                result["status"] = "MISALIGNED"
+                result["note"] = (
+                    "Index and futures latest candles are too far apart."
+                )
+                return result
+
+        # Need 20 completed futures candles before the matched candle.
+        if matched_position < 20:
+            result["status"] = "INSUFFICIENT_DATA"
             result["note"] = (
-                "Latest index and futures candles do not match. "
-                "Volume confirmation blocked for safety."
+                "20 previous completed futures candles are not available "
+                "before the matched candle."
             )
             return result
 
-        current_volume = safe_number(futures_last.get("volume"))
+        current_volume = safe_number(
+            matched_candle.get("volume")
+        )
+
+        previous_candles = futures_candles[
+            matched_position - 20:matched_position
+        ]
+
         previous_volumes = [
             safe_number(candle.get("volume"))
-            for candle in futures_candles[-21:-1]
+            for candle in previous_candles
         ]
 
         if current_volume is None or current_volume <= 0:
             result["status"] = "INVALID_VOLUME"
-            result["note"] = "Latest completed futures candle has no valid volume."
+            result["note"] = (
+                "Matched futures candle has no valid volume."
+            )
             return result
 
-        if len(previous_volumes) != 20 or any(
-            value is None or value < 0 for value in previous_volumes
+        if (
+            len(previous_volumes) != 20
+            or any(
+                value is None or value < 0
+                for value in previous_volumes
+            )
         ):
             result["status"] = "INVALID_VOLUME"
-            result["note"] = "Previous 20 futures candle volumes are incomplete."
+            result["note"] = (
+                "Previous 20 futures candle volumes are incomplete."
+            )
             return result
 
         average_volume = sum(previous_volumes) / 20
+
         if average_volume <= 0:
             result["status"] = "INVALID_AVERAGE"
-            result["note"] = "Previous 20-candle average volume is zero."
+            result["note"] = (
+                "Previous 20-candle average volume is zero."
+            )
             return result
 
         ratio = current_volume / average_volume
@@ -415,16 +528,18 @@ def get_futures_volume_confirmation(symbol, timeframe, index_candles):
             "volume": current_volume,
             "average_volume_20": round(average_volume, 2),
             "volume_ratio": round(ratio, 3),
-            "volume_signal": "CONFIRMED" if confirmed else "LOW_VOLUME",
-            "futures_symbol": futures_data.get("symbol"),
-            "futures_expiry": futures_data.get("expiry"),
-            "candle_time": futures_time.isoformat(),
+            "volume_signal": (
+                "CONFIRMED" if confirmed else "LOW_VOLUME"
+            ),
+            "candle_time": matched_time.isoformat(),
             "note": (
-                "Latest completed futures candle volume compared with "
-                "the previous 20 completed futures candles. Historical data, "
+                "Volume calculated from the latest common completed "
+                "index/futures candle and compared with the previous "
+                "20 completed futures candles. Historical candle volume, "
                 "not real-time tick volume."
             ),
         })
+
         return result
 
     except Exception as exc:
