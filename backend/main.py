@@ -27,6 +27,7 @@ from market_data import (
     get_historical_candles,
     calculate_vwap_volume_profile,
     get_nifty_futures_candles,
+    get_index_futures_candles,
 )
 from option_chain import get_option_chain
 from signals import generate_signal
