@@ -859,55 +859,171 @@ def calculate_vwap_volume_profile(
 
 
 # ---------------------------------------------------------
-# NIFTY FUTURES CONTRACT CACHE
+# NIFTY / SENSEX FUTURES CONTRACT CACHE
 # ---------------------------------------------------------
 
-def _get_cached_futures_contract():
-    global _futures_contract_cache
-    global _futures_contract_cache_time
+_futures_contract_cache = {}
+_futures_contract_cache_time = {}
+_futures_contract_lock = Lock()
+
+
+def _get_cached_futures_contract(symbol="NIFTY"):
+    """
+    Get the correct nearest-expiry futures contract
+    separately for NIFTY and SENSEX.
+
+    SENSEX is never allowed to fall back to NIFTY.
+    """
+
+    symbol = str(symbol).upper().strip()
+
+    if symbol not in ("NIFTY", "SENSEX"):
+        return {
+            "status": "UNAVAILABLE",
+            "message": "Unsupported futures symbol",
+        }
 
     with _futures_contract_lock:
         now = time.time()
 
-        if (
-            _futures_contract_cache is not None
-            and now - _futures_contract_cache_time < 3600
-        ):
-            return _futures_contract_cache
-
-        from angel_option_chain import (
-            get_nifty_futures_contract,
+        cached = _futures_contract_cache.get(symbol)
+        cached_time = _futures_contract_cache_time.get(
+            symbol,
+            0.0,
         )
 
-        contract = get_nifty_futures_contract()
+        if cached and now - cached_time < 3600:
+            return cached
+
+        try:
+            from angel_option_chain import (
+                get_index_futures_contract,
+            )
+
+            contract = get_index_futures_contract(
+                symbol=symbol
+            )
+
+        except ImportError:
+            # Backward compatibility for older NIFTY-only
+            # angel_option_chain.py files.
+            if symbol == "NIFTY":
+                try:
+                    from angel_option_chain import (
+                        get_nifty_futures_contract,
+                    )
+
+                    contract = get_nifty_futures_contract()
+
+                except Exception as error:
+                    return {
+                        "status": "UNAVAILABLE",
+                        "message": str(error),
+                    }
+            else:
+                return {
+                    "status": "UNAVAILABLE",
+                    "message": (
+                        "SENSEX Futures contract lookup "
+                        "is not available in angel_option_chain.py"
+                    ),
+                }
+
+        except Exception as error:
+            return {
+                "status": "UNAVAILABLE",
+                "message": str(error),
+            }
 
         if (
-            isinstance(contract, dict)
-            and contract.get("status") == "SUCCESS"
+            not isinstance(contract, dict)
+            or contract.get("status") != "SUCCESS"
         ):
-            _futures_contract_cache = contract
-            _futures_contract_cache_time = time.time()
+            return contract if isinstance(contract, dict) else {
+                "status": "UNAVAILABLE",
+                "message": "Invalid futures contract response",
+            }
+
+        # Do not accept a mismatched contract.
+        contract_symbol = str(
+            contract.get("tradingsymbol", "")
+        ).upper()
+
+        if symbol not in contract_symbol:
+            return {
+                "status": "UNAVAILABLE",
+                "message": (
+                    f"Wrong futures contract returned for {symbol}: "
+                    f"{contract_symbol or 'unknown symbol'}"
+                ),
+            }
+
+        exchange = (
+            contract.get("exchange")
+            or contract.get("exch_seg")
+        )
+
+        # Exchange must come from the actual instrument master.
+        if not exchange:
+            return {
+                "status": "UNAVAILABLE",
+                "message": (
+                    f"{symbol} Futures exchange is missing "
+                    "from the contract response"
+                ),
+            }
+
+        required_fields = (
+            "token",
+            "tradingsymbol",
+            "expiry",
+        )
+
+        if any(not contract.get(field) for field in required_fields):
+            return {
+                "status": "UNAVAILABLE",
+                "message": (
+                    f"{symbol} Futures contract is missing "
+                    "token, tradingsymbol or expiry"
+                ),
+            }
+
+        contract = dict(contract)
+        contract["exchange"] = str(exchange).upper()
+        contract["underlying"] = symbol
+
+        _futures_contract_cache[symbol] = contract
+        _futures_contract_cache_time[symbol] = time.time()
 
         return contract
 
 
 # ---------------------------------------------------------
-# NIFTY FUTURES HISTORICAL CANDLES
+# GENERIC NIFTY / SENSEX FUTURES HISTORICAL CANDLES
 # ---------------------------------------------------------
 
-def get_nifty_futures_candles(timeframe="15m"):
+def get_index_futures_candles(
+    symbol="NIFTY",
+    timeframe="15m",
+):
     """
-    Fetch nearest-expiry NIFTY Futures historical candles.
+    Fetch historical futures candles for NIFTY or SENSEX.
 
-    Futures data is historical here. It is not automatically
-    a live option premium or a live trading signal.
+    Futures volume remains separate from index candles.
+    This function does not create a live trading signal.
     """
+
+    symbol = str(symbol).upper().strip()
+
+    if symbol not in ("NIFTY", "SENSEX"):
+        raise ValueError("Unsupported futures symbol")
 
     if timeframe not in INTERVALS:
         raise ValueError("Unsupported timeframe")
 
     cache_key = (
-        "nifty_futures_candles",
+        "index_futures_candles",
+        symbol,
         timeframe,
     )
 
@@ -920,7 +1036,7 @@ def get_nifty_futures_candles(timeframe="15m"):
         return cached
 
     try:
-        contract = _get_cached_futures_contract()
+        contract = _get_cached_futures_contract(symbol)
 
         if (
             not isinstance(contract, dict)
@@ -937,25 +1053,13 @@ def get_nifty_futures_candles(timeframe="15m"):
 
             return {
                 "status": "UNAVAILABLE",
+                "underlying": symbol,
+                "timeframe": timeframe,
                 "message": message,
                 "candles": [],
                 "live": False,
                 "trading_signal_allowed": False,
             }
-
-        required_fields = (
-            "token",
-            "tradingsymbol",
-            "expiry",
-        )
-
-        if any(
-            not contract.get(field)
-            for field in required_fields
-        ):
-            raise RuntimeError(
-                "Futures contract is missing required fields"
-            )
 
         days = {
             "15m": 90,
@@ -966,12 +1070,19 @@ def get_nifty_futures_candles(timeframe="15m"):
         end_date = datetime.now(IST)
         start_date = end_date - timedelta(days=days)
 
+        exchange = contract["exchange"]
+
         candles = _fetch_candles_range(
-            "NFO",
+            exchange,
             contract["token"],
             timeframe,
             start_date,
             end_date,
+        )
+
+        total_volume = sum(
+            max(0, candle["volume"])
+            for candle in candles
         )
 
         result = {
@@ -980,18 +1091,22 @@ def get_nifty_futures_candles(timeframe="15m"):
                 if candles
                 else "UNAVAILABLE"
             ),
+            "underlying": symbol,
             "symbol": contract["tradingsymbol"],
             "token": contract["token"],
+            "exchange": exchange,
             "expiry": contract["expiry"],
             "timeframe": timeframe,
             "candle_count": len(candles),
             "candles": candles,
-            "total_volume": sum(
-                candle["volume"]
-                for candle in candles
-            ),
+            "total_volume": total_volume,
             "live": False,
             "trading_signal_allowed": False,
+            "updated_at": datetime.now(IST).isoformat(),
+            "note": (
+                "Historical futures candles and volume only. "
+                "Not a live futures quote or option premium."
+            ),
         }
 
         if candles:
@@ -1002,8 +1117,28 @@ def get_nifty_futures_candles(timeframe="15m"):
     except Exception as error:
         return {
             "status": "UNAVAILABLE",
+            "underlying": symbol,
+            "timeframe": timeframe,
             "message": str(error),
             "candles": [],
             "live": False,
             "trading_signal_allowed": False,
         }
+
+
+# ---------------------------------------------------------
+# BACKWARD COMPATIBILITY
+# ---------------------------------------------------------
+
+def get_nifty_futures_candles(timeframe="15m"):
+    return get_index_futures_candles(
+        symbol="NIFTY",
+        timeframe=timeframe,
+    )
+
+
+def get_sensex_futures_candles(timeframe="15m"):
+    return get_index_futures_candles(
+        symbol="SENSEX",
+        timeframe=timeframe,
+    )
