@@ -433,6 +433,113 @@ def get_futures_volume_confirmation(symbol, timeframe, index_candles):
         return result
 
 
+def analyze_timeframe(symbol, timeframe):
+    symbol = normalize_symbol(symbol)
+    timeframe = validate_timeframe(timeframe)
+    cache_key = (symbol, timeframe)
+
+    with ANALYSIS_CACHE_LOCK:
+        cached = ANALYSIS_CACHE.get(cache_key)
+        if cached and time_module.monotonic() - cached["saved_at"] < ANALYSIS_CACHE_TTL[timeframe]:
+            return copy.deepcopy(cached["data"])
+
+    candles = get_historical_candles(symbol, timeframe)
+    if not candles:
+        raise RuntimeError(f"No historical candles available for {symbol} {timeframe}")
+
+    candles = get_closed_candles(candles, timeframe)
+    indicators = calculate_indicators(candles)
+    if not isinstance(indicators, dict) or indicators.get("error"):
+        raise RuntimeError(
+            indicators.get("error", "Invalid indicator response")
+            if isinstance(indicators, dict) else "Invalid indicator response"
+        )
+
+    required = ("close", "ema_20", "ema_50", "rsi", "macd", "macd_signal", "atr", "adx")
+    values = {key: safe_number(indicators.get(key)) for key in required}
+    missing = [key for key, value in values.items() if value is None]
+    if missing:
+        raise RuntimeError("Invalid or missing indicators: " + ", ".join(missing))
+
+    price, ema20, ema50 = values["close"], values["ema_20"], values["ema_50"]
+    rsi, macd, macd_signal = values["rsi"], values["macd"], values["macd_signal"]
+    atr, adx = values["atr"], values["adx"]
+
+    if price <= 0 or atr <= 0 or not 0 <= rsi <= 100 or adx < 0:
+        raise RuntimeError("Indicator values are outside valid ranges")
+
+    volume_confirmation = get_futures_volume_confirmation(
+        symbol, timeframe, candles
+    )
+
+    volume_ratio = safe_number(volume_confirmation.get("volume_ratio"))
+    volume_signal = volume_confirmation.get("volume_signal", "UNAVAILABLE")
+
+    signal = generate_signal(
+        price=price,
+        ema_20=ema20,
+        ema_50=ema50,
+        rsi=rsi,
+        macd=macd,
+        macd_signal=macd_signal,
+        atr=atr,
+        adx=adx,
+        volume_ratio=volume_ratio,
+        volume_signal=volume_signal,
+    )
+
+    if not isinstance(signal, dict):
+        raise RuntimeError("Invalid signal response")
+
+    signal = copy.deepcopy(signal)
+    signal["entry"] = signal.get("entry_price", signal.get("entry"))
+
+    if not volume_confirmation.get("confirmed"):
+        signal.update({
+            "signal": "WAIT",
+            "action": "WAIT",
+            "reason": "Futures volume confirmation not available or below average.",
+            "trading_signal_allowed": False,
+        })
+
+    if price > ema20 > ema50 and macd > macd_signal:
+        direction = "BULLISH"
+    elif price < ema20 < ema50 and macd < macd_signal:
+        direction = "BEARISH"
+    else:
+        direction = "NEUTRAL"
+
+    result = {
+        "timeframe": timeframe,
+        "direction": direction,
+        "price": price,
+        "indicators": {
+            "ema_20": ema20,
+            "ema_50": ema50,
+            "rsi": rsi,
+            "macd": macd,
+            "macd_signal": macd_signal,
+            "atr": atr,
+            "adx": adx,
+            "volume": volume_confirmation.get("volume"),
+            "average_volume_20": volume_confirmation.get("average_volume_20"),
+            "volume_ratio": volume_ratio,
+            "volume_signal": volume_signal,
+            "volume_available": volume_confirmation.get("confirmed", False),
+        },
+        "futures_volume_confirmation": volume_confirmation,
+        "signal": signal,
+        "candle_confirmation": "CLOSED_CANDLES_ONLY",
+    }
+
+    with ANALYSIS_CACHE_LOCK:
+        ANALYSIS_CACHE[cache_key] = {
+            "saved_at": time_module.monotonic(),
+            "data": copy.deepcopy(result),
+        }
+
+    return result
+
 
 
 
