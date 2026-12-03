@@ -1,5 +1,5 @@
 
-from datetime import datetime, timezone
+from datetime import datetime
 import math
 
 
@@ -8,14 +8,8 @@ def _number(value):
     try:
         if value is None or value == "":
             return None
-
         number = float(value)
-
-        if not math.isfinite(number):
-            return None
-
-        return number
-
+        return number if math.isfinite(number) else None
     except (TypeError, ValueError, OverflowError):
         return None
 
@@ -23,7 +17,6 @@ def _number(value):
 def _normalise_expiry(value):
     if value is None:
         return ""
-
     return "".join(
         char for char in str(value).upper()
         if char.isalnum()
@@ -31,16 +24,13 @@ def _normalise_expiry(value):
 
 
 def _get_rows(max_age_seconds=180):
-    """Get only fresh option quotes from Angel One WebSocket."""
+    """Accept only fresh live Angel One WebSocket option quotes."""
     try:
         from angel_option_chain import get_live_option_quotes
 
         result = get_live_option_quotes(
             max_age_seconds=max_age_seconds
         )
-
-        if isinstance(result, list):
-            return result
 
         if not isinstance(result, dict):
             return []
@@ -49,7 +39,6 @@ def _get_rows(max_age_seconds=180):
             return []
 
         rows = result.get("quotes")
-
         if not isinstance(rows, list):
             rows = result.get("data", [])
 
@@ -81,17 +70,21 @@ def _empty_result(symbol, expiry, message):
         "IV": None,
         "option_chain": [],
         "message": message,
+        "premium_entry": None,
+        "premium_stop_loss": None,
+        "premium_target_1": None,
+        "premium_target_2": None,
+        "premium_status": "UNAVAILABLE",
     }
 
 
 def _calculate_max_pain(chain):
-    """Calculate estimated Max Pain from available strike OI."""
+    """Estimate Max Pain from the received strike-wise OI."""
     if not chain:
         return None
 
     candidates = sorted({
-        item["strike"]
-        for item in chain
+        item["strike"] for item in chain
     })
 
     best_strike = None
@@ -104,22 +97,14 @@ def _calculate_max_pain(chain):
             strike = item["strike"]
 
             call_intrinsic = max(
-                settlement_price - strike,
-                0
+                settlement_price - strike, 0
             )
-
             put_intrinsic = max(
-                strike - settlement_price,
-                0
+                strike - settlement_price, 0
             )
 
-            payout += (
-                item["CE_OI"] * call_intrinsic
-            )
-
-            payout += (
-                item["PE_OI"] * put_intrinsic
-            )
+            payout += item["CE_OI"] * call_intrinsic
+            payout += item["PE_OI"] * put_intrinsic
 
         if (
             minimum_payout is None
@@ -138,7 +123,8 @@ def get_option_chain(symbol="NIFTY", expiry=None):
         return _empty_result(
             symbol,
             expiry,
-            "Currently only NIFTY option chain is supported."
+            "Currently only NIFTY option chain is supported. "
+            "SENSEX option premium feed is not available here."
         )
 
     rows = _get_rows(max_age_seconds=180)
@@ -152,19 +138,17 @@ def get_option_chain(symbol="NIFTY", expiry=None):
 
     if expiry:
         wanted_expiry = _normalise_expiry(expiry)
-
         rows = [
             row for row in rows
-            if _normalise_expiry(
-                row.get("expiry")
-            ) == wanted_expiry
+            if _normalise_expiry(row.get("expiry"))
+            == wanted_expiry
         ]
 
     if not rows:
         return _empty_result(
             symbol,
             expiry,
-            "No fresh option quotes found for the requested expiry."
+            "No fresh option quotes found for requested expiry."
         )
 
     strikes = {}
@@ -191,11 +175,10 @@ def get_option_chain(symbol="NIFTY", expiry=None):
 
         ltp = _number(row.get("ltp"))
 
-        if ltp is None or ltp < 0:
+        if ltp is None or ltp <= 0:
             continue
 
         raw_oi = row.get("open_interest")
-
         if raw_oi is None:
             raw_oi = row.get("oi")
 
@@ -204,16 +187,14 @@ def get_option_chain(symbol="NIFTY", expiry=None):
         if oi is None or oi < 0:
             continue
 
-        oi_change = _number(
-            row.get("oi_change")
-        )
-
-        volume = _number(
-            row.get("volume")
-        )
+        oi_change = _number(row.get("oi_change"))
+        volume = _number(row.get("volume"))
 
         if volume is None or volume < 0:
             volume = 0
+
+        bid = _number(row.get("bid"))
+        ask = _number(row.get("ask"))
 
         if strike not in strikes:
             strikes[strike] = {
@@ -226,6 +207,10 @@ def get_option_chain(symbol="NIFTY", expiry=None):
                 "PE_volume": 0,
                 "CE_LTP": None,
                 "PE_LTP": None,
+                "CE_bid": None,
+                "PE_bid": None,
+                "CE_ask": None,
+                "PE_ask": None,
             }
 
         valid_quote_count += 1
@@ -247,6 +232,9 @@ def get_option_chain(symbol="NIFTY", expiry=None):
         strikes[strike][
             f"{option_type}_LTP"
         ] = ltp
+
+        strikes[strike][f"{option_type}_bid"] = bid
+        strikes[strike][f"{option_type}_ask"] = ask
 
         timestamp = row.get("exchange_timestamp_ist")
 
@@ -280,7 +268,6 @@ def get_option_chain(symbol="NIFTY", expiry=None):
     total_ce_oi = sum(
         item["CE_OI"] for item in chain
     )
-
     total_pe_oi = sum(
         item["PE_OI"] for item in chain
     )
@@ -288,7 +275,6 @@ def get_option_chain(symbol="NIFTY", expiry=None):
     total_ce_change = sum(
         item["CE_OI_change"] for item in chain
     )
-
     total_pe_change = sum(
         item["PE_OI_change"] for item in chain
     )
@@ -296,22 +282,15 @@ def get_option_chain(symbol="NIFTY", expiry=None):
     total_ce_volume = sum(
         item["CE_volume"] for item in chain
     )
-
     total_pe_volume = sum(
         item["PE_volume"] for item in chain
     )
 
-    # PCR is unavailable when CE OI is zero or missing.
     pcr = None
-
     if oi_record_count > 0 and total_ce_oi > 0:
-        pcr = round(
-            total_pe_oi / total_ce_oi,
-            4
-        )
+        pcr = round(total_pe_oi / total_ce_oi, 4)
 
     max_pain = None
-
     if oi_record_count > 0:
         max_pain = _calculate_max_pain(chain)
 
@@ -334,7 +313,6 @@ def get_option_chain(symbol="NIFTY", expiry=None):
         "status": "SUCCESS",
         "symbol": symbol,
         "expiry": selected_expiry,
-
         "live": True,
         "trading_signal_allowed": False,
 
@@ -350,28 +328,32 @@ def get_option_chain(symbol="NIFTY", expiry=None):
 
         "total_CE_OI": total_ce_oi,
         "total_PE_OI": total_pe_oi,
-
         "total_CE_OI_change": total_ce_change,
         "total_PE_OI_change": total_pe_change,
-
         "total_CE_volume": total_ce_volume,
         "total_PE_volume": total_pe_volume,
 
         "PCR": pcr,
         "max_pain": max_pain,
-
         "option_chain": chain,
 
-        # IV is not supplied by the current WebSocket quote rows.
+        # IV and premium risk levels are not fabricated.
         "IV": None,
+        "premium_entry": None,
+        "premium_stop_loss": None,
+        "premium_target_1": None,
+        "premium_target_2": None,
+        "premium_status": "UNAVAILABLE",
 
-        "message": "Fresh Angel One option quotes processed.",
+        "message": "Angel One option quotes processed.",
 
         "note": (
-            "PCR and Max Pain are estimates from the received option "
-            "contracts and OI. OI change is measured from the first "
-            "baseline captured by this running process, not official "
-            "09:15 opening OI. IV requires a separate verified Greeks "
-            "feed. Option-chain data alone never authorizes a trade."
+            "PCR and Max Pain are estimates from received contracts "
+            "and OI. OI change uses the first captured process "
+            "baseline, not official 09:15 opening OI. IV requires "
+            "a separate verified Greeks feed. Premium entry, SL "
+            "and targets remain unavailable until verified option "
+            "premium history and risk levels are available. "
+            "Option-chain data alone never authorizes a trade."
         ),
     }
