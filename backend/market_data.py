@@ -1,12 +1,13 @@
 
-from datetime import datetime, timedelta
-from zoneinfo import ZoneInfo
-from threading import Lock
-from collections import defaultdict
-import time
+import copy
 import math
+import time
+from datetime import datetime, timedelta, time as datetime_time
+from threading import Lock
+from zoneinfo import ZoneInfo
 
 from smartapi_client import connect_angel
+
 
 IST = ZoneInfo("Asia/Kolkata")
 
@@ -29,10 +30,38 @@ INTERVALS = {
     "1d": "ONE_DAY",
 }
 
-# Angel One session cache
-_api = None
-_api_time = 0
-_api_lock = Lock()
+CANDLE_CACHE_TTL = {
+    "15m": 180,
+    "1h": 600,
+    "1d": 3600,
+}
+
+FUTURES_CACHE_TTL = {
+    "15m": 300,
+    "1h": 900,
+    "1d": 3600,
+}
+
+QUOTE_CACHE_TTL = 30
+SESSION_CACHE_TTL = 1200
+
+# SmartAPI request protection
+REQUEST_MIN_GAP_SECONDS = 3
+RATE_LIMIT_COOLDOWN_SECONDS = 120
+
+_request_lock = Lock()
+_last_request_time = 0.0
+_rate_limit_until = 0.0
+
+_session_lock = Lock()
+_session_obj = None
+_session_time = 0.0
+
+_cache_lock = Lock()
+_quote_cache = {}
+_candle_cache = {}
+_futures_cache = {}
+_futures_contract_cache = {}
 
 # Prevent duplicate simultaneous requests for the same cache key.
 _key_locks = {}
@@ -42,881 +71,537 @@ _key_locks_guard = Lock()
 def _get_key_lock(key):
     with _key_locks_guard:
         lock = _key_locks.get(key)
-
         if lock is None:
             lock = Lock()
             _key_locks[key] = lock
-
         return lock
 
-# Serialize SmartAPI requests
-_request_lock = Lock()
-_last_request = 0.0
-_blocked_until = 0.0
-_rate_limit_seconds = 120
-_min_request_gap = 3.0
 
-# General cache
-_cache = {}
-_cache_lock = Lock()
-
-QUOTE_CACHE_SECONDS = 30
-
-CANDLE_CACHE_SECONDS = {
-    "15m": 180,
-    "1h": 600,
-    "1d": 3600,
-}
-
-FUTURES_CANDLE_CACHE_SECONDS = {
-    "15m": 300,
-    "1h": 900,
-    "1d": 3600,
-}
-
-_futures_contract_cache = None
-_futures_contract_cache_time = 0.0
-_futures_contract_lock = Lock()
-
-TIMESTAMP_KEYS = {
-    "exchfeedtime",
-    "exchtradetime",
-    "exchangetimestamp",
-    "lasttradetime",
-    "lasttradetimestamp",
-    "timestamp",
-    "tradetimestamp",
-    "feedtime",
-}
+def _now():
+    return datetime.now(IST)
 
 
-# ---------------------------------------------------------
-# CACHE
-# ---------------------------------------------------------
-
-def _cache_get(key, ttl):
-    now = time.time()
-
-    with _cache_lock:
-        item = _cache.get(key)
-
-        if item and now - item["time"] < ttl:
-            return item["data"]
-
-    return None
+def _valid_symbol(symbol):
+    symbol = str(symbol).upper().strip()
+    if symbol not in SYMBOLS:
+        raise ValueError("Unsupported symbol")
+    return symbol
 
 
-def _cache_set(key, data):
-    with _cache_lock:
-        _cache[key] = {
-            "time": time.time(),
-            "data": data,
-        }
+def _valid_timeframe(timeframe):
+    timeframe = str(timeframe).lower().strip()
+    if timeframe not in INTERVALS:
+        raise ValueError("Unsupported timeframe")
+    return timeframe
 
 
-# ---------------------------------------------------------
-# ANGEL ONE CONNECTION
-# ---------------------------------------------------------
+def _get_session():
+    global _session_obj, _session_time
 
-def get_api():
-    global _api, _api_time
-
-    with _api_lock:
+    with _session_lock:
         now = time.time()
 
-        if _api is not None and now - _api_time < 1200:
-            return _api
+        if (
+            _session_obj is not None
+            and now - _session_time < SESSION_CACHE_TTL
+        ):
+            return _session_obj
 
-        api = connect_angel()
+        session = connect_angel()
 
-        if api is None:
-            raise RuntimeError("Angel One connection failed")
+        if not session:
+            raise RuntimeError("Angel One session unavailable")
 
-        _api = api
-        _api_time = time.time()
+        _session_obj = session
+        _session_time = now
 
-        return _api
-
-
-def _is_rate_limit_error(message):
-    message = str(message or "").lower()
-
-    markers = (
-        "access denied",
-        "rate limit",
-        "rate-limit",
-        "too many",
-        "exceeding access rate",
-        "request limit",
-        "429",
-    )
-
-    return any(marker in message for marker in markers)
+        return session
 
 
-def api_request(function):
-    """
-    Run one SmartAPI request at a time.
-    Apply a cooldown when Angel One reports rate limiting.
-    """
-
-    global _last_request, _blocked_until
+def _api_request(method_name, *args, **kwargs):
+    global _last_request_time, _rate_limit_until
 
     with _request_lock:
         now = time.time()
 
-        if now < _blocked_until:
-            remaining = max(1, int(_blocked_until - now))
-
+        if now < _rate_limit_until:
             raise RuntimeError(
-                "Angel One rate limit cooldown active. "
-                f"Retry in about {remaining} seconds."
+                "Angel One API cooldown active. Please retry later."
             )
 
-        wait = _min_request_gap - (now - _last_request)
+        wait_time = (
+            REQUEST_MIN_GAP_SECONDS
+            - (now - _last_request_time)
+        )
 
-        if wait > 0:
-            time.sleep(wait)
+        if wait_time > 0:
+            time.sleep(wait_time)
 
-        _last_request = time.time()
+        session = _get_session()
+
+        method = getattr(session, method_name, None)
+
+        if method is None:
+            raise RuntimeError(
+                f"Angel One method unavailable: {method_name}"
+            )
 
         try:
-            result = function()
+            result = method(*args, **kwargs)
+            _last_request_time = time.time()
 
-            if not isinstance(result, dict):
-                raise RuntimeError(
-                    "Invalid Angel One response"
-                )
+            if isinstance(result, dict):
+                message = str(
+                    result.get("message", "")
+                ).lower()
 
-            if not result.get("status"):
-                message = (
-                    result.get("message")
-                    or result.get("error")
-                    or "Angel One request failed"
-                )
+                error_code = str(
+                    result.get("errorcode", "")
+                ).lower()
 
-                if _is_rate_limit_error(message):
-                    _blocked_until = (
-                        time.time() + _rate_limit_seconds
+                if (
+                    "rate" in message
+                    or "access denied" in message
+                    or "access denied" in error_code
+                ):
+                    _rate_limit_until = (
+                        time.time()
+                        + RATE_LIMIT_COOLDOWN_SECONDS
                     )
-
-                raise RuntimeError(str(message))
+                    raise RuntimeError(
+                        "Angel One rate limit reached"
+                    )
 
             return result
 
         except Exception as error:
-            if _is_rate_limit_error(error):
-                _blocked_until = (
-                    time.time() + _rate_limit_seconds
+            _last_request_time = time.time()
+
+            message = str(error).lower()
+
+            if (
+                "rate" in message
+                or "access denied" in message
+                or "exceeding access rate" in message
+            ):
+                _rate_limit_until = (
+                    time.time()
+                    + RATE_LIMIT_COOLDOWN_SECONDS
                 )
 
             raise
 
 
-# ---------------------------------------------------------
-# TIMESTAMP NORMALIZATION
-# ---------------------------------------------------------
+def _cache_get(cache, key, ttl):
+    with _cache_lock:
+        item = cache.get(key)
 
-def normalize_timestamp(value):
+        if not item:
+            return None
+
+        created_at, value = item
+
+        if time.time() - created_at > ttl:
+            return None
+
+        return copy.deepcopy(value)
+
+
+def _cache_set(cache, key, value):
+    with _cache_lock:
+        cache[key] = (
+            time.time(),
+            copy.deepcopy(value),
+        )
+
+
+def _normalize_timestamp(value):
     if value is None:
         return None
 
-    if isinstance(value, (int, float)):
-        try:
-            stamp = float(value)
+    if isinstance(value, datetime):
+        dt = value
 
-            if stamp > 100000000000:
-                stamp /= 1000
+    else:
+        text = str(value).strip()
 
-            parsed = datetime.fromtimestamp(
-                stamp,
-                tz=IST,
-            )
-
-            return parsed.isoformat()
-
-        except (ValueError, OSError, OverflowError):
+        if not text:
             return None
 
-    if not isinstance(value, str):
-        return None
-
-    value = value.strip()
-
-    if not value:
-        return None
-
-    try:
-        parsed = datetime.fromisoformat(
-            value.replace("Z", "+00:00")
-        )
-
-        if parsed.tzinfo is None:
-            parsed = parsed.replace(tzinfo=IST)
-
-        return parsed.astimezone(IST).isoformat()
-
-    except ValueError:
-        pass
-
-    formats = [
-        "%d-%b-%Y %H:%M:%S",
-        "%d-%b-%Y %H:%M",
-        "%Y-%m-%d %H:%M:%S",
-        "%Y-%m-%d %H:%M",
-        "%d/%m/%Y %H:%M:%S",
-        "%d/%m/%Y %H:%M",
-    ]
-
-    for date_format in formats:
         try:
-            parsed = datetime.strptime(
-                value,
-                date_format,
+            dt = datetime.fromisoformat(
+                text.replace("Z", "+00:00")
+            )
+        except Exception:
+            return None
+
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=IST)
+    else:
+        dt = dt.astimezone(IST)
+
+    return dt.isoformat()
+
+
+def _normalize_candle(row):
+    try:
+        if isinstance(row, dict):
+            timestamp = (
+                row.get("time")
+                or row.get("timestamp")
+                or row.get("date")
             )
 
-            return parsed.replace(
-                tzinfo=IST
-            ).isoformat()
+            return {
+                "time": _normalize_timestamp(timestamp),
+                "open": float(row.get("open")),
+                "high": float(row.get("high")),
+                "low": float(row.get("low")),
+                "close": float(row.get("close")),
+                "volume": float(row.get("volume", 0) or 0),
+            }
 
-        except ValueError:
+        if len(row) < 6:
+            return None
+
+        return {
+            "time": _normalize_timestamp(row[0]),
+            "open": float(row[1]),
+            "high": float(row[2]),
+            "low": float(row[3]),
+            "close": float(row[4]),
+            "volume": float(row[5] or 0),
+        }
+
+    except (TypeError, ValueError, IndexError):
+        return None
+
+
+def _clean_candles(rows):
+    result = []
+
+    for row in rows or []:
+        candle = _normalize_candle(row)
+
+        if not candle or not candle["time"]:
             continue
 
-    return None
+        values = [
+            candle["open"],
+            candle["high"],
+            candle["low"],
+            candle["close"],
+            candle["volume"],
+        ]
 
+        if not all(math.isfinite(x) for x in values):
+            continue
 
-def find_exchange_timestamp(data):
-    if not isinstance(data, dict):
-        return None, None
-
-    preferred_keys = [
-        "exchFeedTime",
-        "exchTradeTime",
-        "exchangeTimestamp",
-        "lastTradeTime",
-        "lastTradeTimestamp",
-        "timestamp",
-        "tradeTimestamp",
-        "feedTime",
-    ]
-
-    for preferred in preferred_keys:
-        for key, value in data.items():
-            normalized_key = (
-                str(key)
-                .lower()
-                .replace("_", "")
-                .replace("-", "")
-            )
-
-            if normalized_key != preferred.lower():
-                continue
-
-            timestamp = normalize_timestamp(value)
-
-            if timestamp:
-                return timestamp, key
-
-    for value in data.values():
-        if isinstance(value, dict):
-            timestamp, source = find_exchange_timestamp(value)
-
-            if timestamp:
-                return timestamp, source
-
-    return None, None
-
-
-# ---------------------------------------------------------
-# MARKET STATUS
-# ---------------------------------------------------------
-
-def get_market_status():
-    try:
-        get_api()
-
-        return {
-            "connected": True,
-            "mode": "BROKER_CONNECTED",
-            "message": "Angel One login successful",
-        }
-
-    except Exception as error:
-        return {
-            "connected": False,
-            "mode": "DEMO",
-            "message": str(error),
-        }
-
-
-# ---------------------------------------------------------
-# LIVE MARKET QUOTE
-# ---------------------------------------------------------
-
-def get_market_quote(symbol="NIFTY"):
-    symbol = str(symbol).upper().strip()
-
-    if symbol not in SYMBOLS:
-        return {
-            "connected": False,
-            "error": "Unsupported symbol",
-        }
-
-    cache_key = ("quote", symbol)
-
-    cached = _cache_get(
-        cache_key,
-        QUOTE_CACHE_SECONDS,
-    )
-
-    if cached is not None:
-        return cached
-
-    try:
-        item = SYMBOLS[symbol]
-        api = get_api()
-
-        result = api_request(
-            lambda: api.getMarketData(
-                "FULL",
-                {
-                    item["exchange"]: [
-                        item["token"]
-                    ]
-                },
-            )
-        )
-
-        response_data = result.get("data") or {}
-        fetched = response_data.get("fetched") or []
-
-        if not isinstance(fetched, list):
-            raise RuntimeError(
-                "Invalid FULL quote response"
-            )
-
-        raw_data = None
-
-        for quote in fetched:
-            if not isinstance(quote, dict):
-                continue
-
-            if (
-                str(quote.get("symbolToken", ""))
-                == item["token"]
-            ):
-                raw_data = quote
-                break
-
-        if raw_data is None:
-            unfetched = response_data.get("unfetched") or []
-
-            raise RuntimeError(
-                "Requested symbol quote not found. "
-                f"Unfetched: {unfetched}"
-            )
-
-        exchange_timestamp, timestamp_source = (
-            find_exchange_timestamp(raw_data)
-        )
-
-        data = {
-            "connected": True,
-            "symbol": symbol,
-            "data": raw_data,
-            "exchange_timestamp": exchange_timestamp,
-            "timestamp": exchange_timestamp,
-            "quote_timestamp_source": timestamp_source,
-            "market_data_mode": "FULL",
-            "quote_received_at": datetime.now(IST).isoformat(),
-            "cache_status": "FRESH",
-        }
-
-        _cache_set(cache_key, data)
-
-        return data
-
-    except Exception as error:
-        return {
-            "connected": False,
-            "symbol": symbol,
-            "error": str(error),
-            "live": False,
-            "trading_signal_allowed": False,
-        }
-
-
-# ---------------------------------------------------------
-# BASIC CANDLE FETCH
-# ---------------------------------------------------------
-
-def _fetch_candles(params):
-    result = api_request(
-        lambda: get_api().getCandleData(params)
-    )
-
-    rows = result.get("data") or []
-    candles = []
-
-    for candle in rows:
         if (
-            not isinstance(candle, (list, tuple))
-            or len(candle) < 6
+            candle["open"] <= 0
+            or candle["high"] <= 0
+            or candle["low"] <= 0
+            or candle["close"] <= 0
         ):
             continue
 
-        try:
-            candles.append({
-                "time": candle[0],
-                "open": float(candle[1]),
-                "high": float(candle[2]),
-                "low": float(candle[3]),
-                "close": float(candle[4]),
-                "volume": float(candle[5]),
-            })
-
-        except (TypeError, ValueError):
+        if candle["high"] < candle["low"]:
             continue
 
-    return candles
+        result.append(candle)
+
+    result.sort(key=lambda x: x["time"])
+
+    unique = {}
+
+    for candle in result:
+        unique[candle["time"]] = candle
+
+    return list(unique.values())
 
 
-def _candle_params(exchange, token, timeframe, days):
-    if timeframe not in INTERVALS:
-        raise ValueError("Unsupported timeframe")
+def _get_range_days(timeframe):
+    if timeframe in ("15m", "1h"):
+        return 90
 
-    now_ist = datetime.now(IST)
-
-    return {
-        "exchange": exchange,
-        "symboltoken": str(token),
-        "interval": INTERVALS[timeframe],
-        "fromdate": (
-            now_ist - timedelta(days=days)
-        ).strftime("%Y-%m-%d 09:00"),
-        "todate": now_ist.strftime("%Y-%m-%d 15:30"),
-    }
+    return 365
 
 
-# ---------------------------------------------------------
-# CHUNKED HISTORICAL CANDLE FETCH
-# ---------------------------------------------------------
+def _chunk_days(timeframe):
+    if timeframe in ("15m", "1h"):
+        return 25
+
+    return 300
+
 
 def _fetch_candles_range(
     exchange,
-    token,
+    symboltoken,
+    interval,
     timeframe,
-    start_date,
-    end_date,
 ):
-    """
-    Fetch candles in smaller date ranges.
-    Normalize timestamps, remove duplicates and sort.
-    """
-
-    if timeframe not in INTERVALS:
-        raise ValueError("Unsupported timeframe")
-
-    if start_date >= end_date:
-        return []
-
-    # Intraday requests use smaller chunks.
-    # Daily requests use larger chunks.
-    chunk_days = (
-        25
-        if timeframe in ("15m", "1h")
-        else 300
+    end = _now()
+    start = end - timedelta(
+        days=_get_range_days(timeframe)
     )
 
-    all_candles = []
-    cursor = start_date
+    chunk_days = _chunk_days(timeframe)
+    all_rows = []
 
-    while cursor < end_date:
+    cursor = start
+
+    while cursor < end:
         chunk_end = min(
             cursor + timedelta(days=chunk_days),
-            end_date,
+            end,
         )
 
         params = {
             "exchange": exchange,
-            "symboltoken": str(token),
-            "interval": INTERVALS[timeframe],
-            "fromdate": cursor.strftime(
-                "%Y-%m-%d 09:00"
-            ),
-            "todate": chunk_end.strftime(
-                "%Y-%m-%d 15:30"
-            ),
+            "symboltoken": str(symboltoken),
+            "interval": interval,
+            "fromdate": cursor.strftime("%Y-%m-%d %H:%M"),
+            "todate": chunk_end.strftime("%Y-%m-%d %H:%M"),
         }
 
-        # Do not silently return incomplete history
-        # if one of the chunks fails.
-        candles = _fetch_candles(params)
+        response = _api_request(
+            "getCandleData",
+            params,
+        )
 
-        all_candles.extend(candles)
+        if not isinstance(response, dict):
+            raise RuntimeError(
+                "Invalid historical candle response"
+            )
+
+        if response.get("status") is False:
+            raise RuntimeError(
+                response.get(
+                    "message",
+                    "Historical candle request failed",
+                )
+            )
+
+        rows = response.get("data") or []
+
+        all_rows.extend(rows)
 
         cursor = chunk_end
 
-    unique_candles = {}
-
-    for candle in all_candles:
-        timestamp = normalize_timestamp(
-            candle.get("time")
-        )
-
-        if not timestamp:
-            continue
-
-        item = dict(candle)
-        item["time"] = timestamp
-
-        unique_candles[timestamp] = item
-
-    sorted_candles = [
-        unique_candles[key]
-        for key in sorted(unique_candles)
-    ]
-
-    return sorted_candles
+    return _clean_candles(all_rows)
 
 
-# ---------------------------------------------------------
-# NIFTY / SENSEX HISTORICAL CANDLES
-# ---------------------------------------------------------
+def get_market_status():
+    now = _now()
+
+    is_weekday = now.weekday() < 5
+
+    market_start = datetime_time(9, 15)
+    market_end = datetime_time(15, 30)
+
+    is_open = (
+        is_weekday
+        and market_start <= now.time() <= market_end
+    )
+
+    return {
+        "status": "OPEN" if is_open else "CLOSED",
+        "market_open": is_open,
+        "date": now.date().isoformat(),
+        "time": now.isoformat(),
+        "timezone": "Asia/Kolkata",
+    }
 
 
-def get_historical_candles(
-    symbol="NIFTY",
-    timeframe="15m",
-):
-    symbol = str(symbol).upper().strip()
-
-    if symbol not in SYMBOLS:
-        raise ValueError("Unsupported symbol")
-
-    if timeframe not in INTERVALS:
-        raise ValueError("Unsupported timeframe")
-
-    cache_key = ("candles", symbol, timeframe)
+def get_market_quote(symbol):
+    symbol = _valid_symbol(symbol)
 
     cached = _cache_get(
-        cache_key,
-        CANDLE_CACHE_SECONDS[timeframe],
+        _quote_cache,
+        symbol,
+        QUOTE_CACHE_TTL,
     )
 
     if cached is not None:
         return cached
 
-    # Only one request for this symbol/timeframe at a time.
-    with _get_key_lock(cache_key):
-
-        # Check cache again after acquiring the lock.
+    with _get_key_lock(("quote", symbol)):
         cached = _cache_get(
-            cache_key,
-            CANDLE_CACHE_SECONDS[timeframe],
+            _quote_cache,
+            symbol,
+            QUOTE_CACHE_TTL,
         )
 
         if cached is not None:
             return cached
 
-        item = SYMBOLS[symbol]
+        config = SYMBOLS[symbol]
 
-        days = {
-            "15m": 90,
-            "1h": 90,
-            "1d": 365,
-        }[timeframe]
-
-        end_date = datetime.now(IST)
-        start_date = end_date - timedelta(days=days)
-
-        candles = _fetch_candles_range(
-            item["exchange"],
-            item["token"],
-            timeframe,
-            start_date,
-            end_date,
-        )
-
-        if not candles:
-            raise RuntimeError(
-                f"No historical candles received for "
-                f"{symbol} {timeframe}"
+        try:
+            response = _api_request(
+                "getMarketData",
+                "FULL",
+                {
+                    "exchangeTokens": {
+                        config["exchange"]: [
+                            config["token"]
+                        ]
+                    }
+                },
             )
 
-        _cache_set(cache_key, candles)
+            data = {}
 
-        return candles
+            if isinstance(response, dict):
+                fetched = response.get("data") or {}
+                fetched_values = fetched.get("fetched") or []
 
+                if fetched_values:
+                    data = fetched_values[0]
 
-# ---------------------------------------------------------
-# CANDLE DATETIME
-# ---------------------------------------------------------
-
-def _candle_datetime(value):
-    timestamp = normalize_timestamp(value)
-
-    if not timestamp:
-        return None
-
-    try:
-        return datetime.fromisoformat(timestamp)
-
-    except ValueError:
-        return None
-
-
-# ---------------------------------------------------------
-# VWAP + APPROXIMATE VOLUME PROFILE
-# ---------------------------------------------------------
-
-def calculate_vwap_volume_profile(
-    candles,
-    value_area_percent=70,
-    bin_size=10,
-):
-    """
-    Latest session VWAP and approximate candle-based
-    Volume Profile.
-
-    This is not tick-by-tick exchange volume-at-price data.
-    """
-
-    try:
-        if not candles:
-            return {
-                "status": "UNAVAILABLE",
-                "message": "Candle data unavailable.",
-            }
-
-        if not 1 <= value_area_percent <= 100:
-            raise ValueError(
-                "Invalid value area percentage"
+            price = (
+                data.get("ltp")
+                or data.get("lastPrice")
             )
 
-        if bin_size <= 0:
-            raise ValueError(
-                "Bin size must be positive"
-            )
-
-        valid = []
-
-        for candle in candles:
-            try:
-                candle_time = _candle_datetime(
-                    candle.get("time")
+            if price is None:
+                raise RuntimeError(
+                    "Quote price unavailable"
                 )
 
-                high = float(candle["high"])
-                low = float(candle["low"])
-                close = float(candle["close"])
-                volume = float(candle["volume"])
-
-                if (
-                    candle_time is None
-                    or high < low
-                    or close <= 0
-                    or volume < 0
-                ):
-                    continue
-
-                typical_price = (
-                    high + low + close
-                ) / 3.0
-
-                valid.append({
-                    "datetime": candle_time,
-                    "high": high,
-                    "low": low,
-                    "close": close,
-                    "volume": volume,
-                    "typical_price": typical_price,
-                })
-
-            except (TypeError, ValueError, KeyError):
-                continue
-
-        if not valid:
-            return {
-                "status": "UNAVAILABLE",
-                "message": "No valid candles available.",
-            }
-
-        latest_date = max(
-            item["datetime"].date()
-            for item in valid
-        )
-
-        session = [
-            item for item in valid
-            if item["datetime"].date() == latest_date
-        ]
-
-        session.sort(
-            key=lambda item: item["datetime"]
-        )
-
-        total_volume = sum(
-            item["volume"]
-            for item in session
-        )
-
-        if total_volume <= 0:
-            return {
-                "status": "UNAVAILABLE",
-                "message": "Session volume is zero.",
-            }
-
-        weighted_value = sum(
-            item["typical_price"] * item["volume"]
-            for item in session
-        )
-
-        vwap = weighted_value / total_volume
-        last_close = session[-1]["close"]
-
-        if last_close > vwap:
-            vwap_position = "ABOVE_VWAP"
-
-        elif last_close < vwap:
-            vwap_position = "BELOW_VWAP"
-
-        else:
-            vwap_position = "AT_VWAP"
-
-        profile = defaultdict(float)
-
-        for item in session:
-            bucket = (
-                math.floor(
-                    item["typical_price"] / bin_size
-                ) * bin_size
+            timestamp = (
+                data.get("exchange_timestamp")
+                or data.get("exchangeTimestamp")
+                or data.get("timestamp")
+                or data.get("lastTradedTime")
             )
 
-            profile[bucket] += item["volume"]
-
-        if not profile:
-            return {
-                "status": "UNAVAILABLE",
-                "message": "Volume Profile unavailable.",
-            }
-
-        prices = sorted(profile)
-
-        poc = max(
-            prices,
-            key=lambda price: profile[price],
-        )
-
-        target_volume = (
-            total_volume
-            * value_area_percent
-            / 100
-        )
-
-        poc_index = prices.index(poc)
-
-        left = poc_index
-        right = poc_index
-
-        accumulated = profile[poc]
-
-        while accumulated < target_volume:
-            left_volume = (
-                profile[prices[left - 1]]
-                if left > 0
-                else -1
-            )
-
-            right_volume = (
-                profile[prices[right + 1]]
-                if right < len(prices) - 1
-                else -1
-            )
-
-            if left_volume < 0 and right_volume < 0:
-                break
-
-            if right_volume > left_volume:
-                right += 1
-                accumulated += profile[prices[right]]
-
-            else:
-                left -= 1
-                accumulated += profile[prices[left]]
-
-        val = prices[left]
-        vah = prices[right] + bin_size
-
-        return {
-            "status": "SUCCESS",
-            "session_date": latest_date.isoformat(),
-            "timeframe": "INTRADAY_SESSION",
-            "candle_count": len(session),
-            "vwap": round(vwap, 2),
-            "last_close": round(last_close, 2),
-            "vwap_position": vwap_position,
-            "volume_profile": {
-                "poc": round(
-                    poc + bin_size / 2,
-                    2,
+            result = {
+                "status": "QUOTE_RECEIVED",
+                "symbol": symbol,
+                "price": float(price),
+                "timestamp": _normalize_timestamp(timestamp),
+                "exchange": config["exchange"],
+                "live": False,
+                "message": (
+                    "Quote received. Verify timestamp "
+                    "before treating it as live."
                 ),
-                "vah": round(vah, 2),
-                "val": round(val, 2),
-                "value_area_percent": value_area_percent,
-                "bin_size": bin_size,
-                "total_volume": total_volume,
-                "method": "Candle typical-price approximation",
-            },
-            "note": (
-                "VWAP and Volume Profile use available candles "
-                "for the latest session. Volume Profile is "
-                "approximate, not tick-level."
-            ),
-        }
+            }
 
-    except Exception as error:
-        return {
-            "status": "UNAVAILABLE",
-            "message": str(error),
-        }
+            _cache_set(
+                _quote_cache,
+                symbol,
+                result,
+            )
 
+            return result
 
-# ---------------------------------------------------------
-# NIFTY / SENSEX FUTURES CONTRACT CACHE
-# ---------------------------------------------------------
-
-_futures_contract_cache = {}
-_futures_contract_cache_time = {}
-_futures_contract_lock = Lock()
+        except Exception as error:
+            return {
+                "status": "DATA_UNAVAILABLE",
+                "symbol": symbol,
+                "price": None,
+                "timestamp": None,
+                "live": False,
+                "message": str(error),
+            }
 
 
-def _get_cached_futures_contract(symbol="NIFTY"):
-    """
-    Get the correct nearest-expiry futures contract
-    separately for NIFTY and SENSEX.
+def get_historical_candles(symbol, timeframe="15m"):
+    symbol = _valid_symbol(symbol)
+    timeframe = _valid_timeframe(timeframe)
 
-    SENSEX is never allowed to fall back to NIFTY.
-    """
+    cache_key = (symbol, timeframe)
 
-    symbol = str(symbol).upper().strip()
+    cached = _cache_get(
+        _candle_cache,
+        cache_key,
+        CANDLE_CACHE_TTL[timeframe],
+    )
 
-    if symbol not in ("NIFTY", "SENSEX"):
-        return {
-            "status": "UNAVAILABLE",
-            "message": "Unsupported futures symbol",
-        }
+    if cached is not None:
+        return cached
 
-    with _futures_contract_lock:
-        now = time.time()
-
-        cached = _futures_contract_cache.get(symbol)
-        cached_time = _futures_contract_cache_time.get(
-            symbol,
-            0.0,
+    with _get_key_lock(("candles", cache_key)):
+        cached = _cache_get(
+            _candle_cache,
+            cache_key,
+            CANDLE_CACHE_TTL[timeframe],
         )
 
-        if cached and now - cached_time < 3600:
+        if cached is not None:
+            return cached
+
+        config = SYMBOLS[symbol]
+
+        try:
+            candles = _fetch_candles_range(
+                config["exchange"],
+                config["token"],
+                INTERVALS[timeframe],
+                timeframe,
+            )
+
+            result = {
+                "status": (
+                    "SUCCESS"
+                    if candles
+                    else "DATA_UNAVAILABLE"
+                ),
+                "symbol": symbol,
+                "timeframe": timeframe,
+                "candle_count": len(candles),
+                "candles": candles,
+                "live": False,
+                "message": (
+                    "Historical candles received"
+                    if candles
+                    else "No candles received"
+                ),
+            }
+
+            if candles:
+                _cache_set(
+                    _candle_cache,
+                    cache_key,
+                    result,
+                )
+
+            return result
+
+        except Exception as error:
+            return {
+                "status": "DATA_UNAVAILABLE",
+                "symbol": symbol,
+                "timeframe": timeframe,
+                "candle_count": 0,
+                "candles": [],
+                "live": False,
+                "message": str(error),
+            }
+
+
+def _get_futures_contract(symbol):
+    symbol = _valid_symbol(symbol)
+
+    cached = _cache_get(
+        _futures_contract_cache,
+        symbol,
+        3600,
+    )
+
+    if cached is not None:
+        return cached
+
+    with _get_key_lock(("futures_contract", symbol)):
+        cached = _cache_get(
+            _futures_contract_cache,
+            symbol,
+            3600,
+        )
+
+        if cached is not None:
             return cached
 
         try:
@@ -924,227 +609,116 @@ def _get_cached_futures_contract(symbol="NIFTY"):
                 get_index_futures_contract,
             )
 
-            contract = get_index_futures_contract(
-                symbol=symbol
+            contract = get_index_futures_contract(symbol)
+
+            if not isinstance(contract, dict):
+                raise RuntimeError(
+                    "Invalid futures contract response"
+                )
+
+            token = (
+                contract.get("token")
+                or contract.get("symboltoken")
             )
 
-        except ImportError:
-            # Backward compatibility for older NIFTY-only
-            # angel_option_chain.py files.
-            if symbol == "NIFTY":
-                try:
-                    from angel_option_chain import (
-                        get_nifty_futures_contract,
-                    )
+            if not token:
+                raise RuntimeError(
+                    "Futures token unavailable"
+                )
 
-                    contract = get_nifty_futures_contract()
+            result = {
+                "symbol": contract.get(
+                    "tradingsymbol",
+                    contract.get("symbol", ""),
+                ),
+                "token": str(token),
+                "exchange": contract.get(
+                    "exchange",
+                    "NFO" if symbol == "NIFTY" else "BFO",
+                ),
+                "expiry": contract.get("expiry"),
+            }
 
-                except Exception as error:
-                    return {
-                        "status": "UNAVAILABLE",
-                        "message": str(error),
-                    }
-            else:
-                return {
-                    "status": "UNAVAILABLE",
-                    "message": (
-                        "SENSEX Futures contract lookup "
-                        "is not available in angel_option_chain.py"
-                    ),
-                }
+            _cache_set(
+                _futures_contract_cache,
+                symbol,
+                result,
+            )
+
+            return result
 
         except Exception as error:
-            return {
-                "status": "UNAVAILABLE",
-                "message": str(error),
-            }
-
-        if (
-            not isinstance(contract, dict)
-            or contract.get("status") != "SUCCESS"
-        ):
-            return contract if isinstance(contract, dict) else {
-                "status": "UNAVAILABLE",
-                "message": "Invalid futures contract response",
-            }
-
-        # Do not accept a mismatched contract.
-        contract_symbol = str(
-            contract.get("tradingsymbol", "")
-        ).upper()
-
-        if symbol not in contract_symbol:
-            return {
-                "status": "UNAVAILABLE",
-                "message": (
-                    f"Wrong futures contract returned for {symbol}: "
-                    f"{contract_symbol or 'unknown symbol'}"
-                ),
-            }
-
-        exchange = (
-            contract.get("exchange")
-            or contract.get("exch_seg")
-        )
-
-        # Exchange must come from the actual instrument master.
-        if not exchange:
-            return {
-                "status": "UNAVAILABLE",
-                "message": (
-                    f"{symbol} Futures exchange is missing "
-                    "from the contract response"
-                ),
-            }
-
-        required_fields = (
-            "token",
-            "tradingsymbol",
-            "expiry",
-        )
-
-        if any(not contract.get(field) for field in required_fields):
-            return {
-                "status": "UNAVAILABLE",
-                "message": (
-                    f"{symbol} Futures contract is missing "
-                    "token, tradingsymbol or expiry"
-                ),
-            }
-
-        contract = dict(contract)
-        contract["exchange"] = str(exchange).upper()
-        contract["underlying"] = symbol
-
-        _futures_contract_cache[symbol] = contract
-        _futures_contract_cache_time[symbol] = time.time()
-
-        return contract
-
-
-# ---------------------------------------------------------
-# GENERIC NIFTY / SENSEX FUTURES HISTORICAL CANDLES
-# ---------------------------------------------------------
+            raise RuntimeError(
+                f"Futures contract unavailable: {error}"
+            )
 
 
 def get_index_futures_candles(
     symbol="NIFTY",
     timeframe="15m",
 ):
-    """
-    Historical futures candles for NIFTY and SENSEX.
-    Futures volume remains separate from index candles.
-    """
+    symbol = _valid_symbol(symbol)
+    timeframe = _valid_timeframe(timeframe)
 
-    symbol = str(symbol).upper().strip()
-
-    if symbol not in ("NIFTY", "SENSEX"):
-        raise ValueError("Unsupported futures symbol")
-
-    if timeframe not in INTERVALS:
-        raise ValueError("Unsupported timeframe")
-
-    cache_key = (
-        "index_futures_candles",
-        symbol,
-        timeframe,
-    )
+    cache_key = (symbol, timeframe)
 
     cached = _cache_get(
+        _futures_cache,
         cache_key,
-        FUTURES_CANDLE_CACHE_SECONDS[timeframe],
+        FUTURES_CACHE_TTL[timeframe],
     )
 
     if cached is not None:
         return cached
 
-    with _get_key_lock(cache_key):
-
-        # Recheck after waiting for another request.
+    with _get_key_lock(("futures_candles", cache_key)):
         cached = _cache_get(
+            _futures_cache,
             cache_key,
-            FUTURES_CANDLE_CACHE_SECONDS[timeframe],
+            FUTURES_CACHE_TTL[timeframe],
         )
 
         if cached is not None:
             return cached
 
         try:
-            contract = _get_cached_futures_contract(symbol)
-
-            if (
-                not isinstance(contract, dict)
-                or contract.get("status") != "SUCCESS"
-            ):
-                message = (
-                    contract.get(
-                        "message",
-                        "Futures contract unavailable",
-                    )
-                    if isinstance(contract, dict)
-                    else "Invalid futures contract response"
-                )
-
-                return {
-                    "status": "UNAVAILABLE",
-                    "underlying": symbol,
-                    "timeframe": timeframe,
-                    "message": message,
-                    "candles": [],
-                    "live": False,
-                    "trading_signal_allowed": False,
-                }
-
-            days = {
-                "15m": 90,
-                "1h": 90,
-                "1d": 365,
-            }[timeframe]
-
-            end_date = datetime.now(IST)
-            start_date = end_date - timedelta(days=days)
-
-            exchange = contract["exchange"]
+            contract = _get_futures_contract(symbol)
 
             candles = _fetch_candles_range(
-                exchange,
+                contract["exchange"],
                 contract["token"],
+                INTERVALS[timeframe],
                 timeframe,
-                start_date,
-                end_date,
-            )
-
-            total_volume = sum(
-                max(0, candle["volume"])
-                for candle in candles
             )
 
             result = {
                 "status": (
                     "SUCCESS"
                     if candles
-                    else "UNAVAILABLE"
+                    else "DATA_UNAVAILABLE"
                 ),
                 "underlying": symbol,
-                "symbol": contract["tradingsymbol"],
+                "symbol": contract["symbol"],
                 "token": contract["token"],
-                "exchange": exchange,
-                "expiry": contract["expiry"],
+                "expiry": contract.get("expiry"),
                 "timeframe": timeframe,
                 "candle_count": len(candles),
                 "candles": candles,
-                "total_volume": total_volume,
                 "live": False,
                 "trading_signal_allowed": False,
-                "updated_at": datetime.now(IST).isoformat(),
-                "note": (
-                    "Historical futures candles and volume only. "
-                    "Not a live futures quote or option premium."
+                "message": (
+                    "Historical futures candles received"
+                    if candles
+                    else "No futures candles received"
                 ),
             }
 
             if candles:
-                _cache_set(cache_key, result)
+                _cache_set(
+                    _futures_cache,
+                    cache_key,
+                    result,
+                )
 
             return result
 
@@ -1159,31 +733,120 @@ def get_index_futures_candles(
                 "trading_signal_allowed": False,
             }
 
+
+# Backward compatibility
+def get_nifty_futures_candles(timeframe="15m"):
+    return get_index_futures_candles(
+        "NIFTY",
+        timeframe,
+    )
+
+
+def calculate_vwap_volume_profile(candles):
+    """
+    Approximate session VWAP and volume profile.
+    Uses supplied candles only; does not create a live signal.
+    """
+
+    if not candles:
+        return {
+            "status": "UNAVAILABLE",
+            "vwap": None,
+            "volume_profile": [],
+            "message": "No candles available",
+        }
+
+    try:
+        today = _now().date()
+
+        session_candles = []
+
+        for candle in candles:
+            timestamp = candle.get("time")
+
+            if not timestamp:
+                continue
+
+            dt = datetime.fromisoformat(
+                timestamp.replace("Z", "+00:00")
+            )
+
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=IST)
+
+            dt = dt.astimezone(IST)
+
+            if dt.date() == today:
+                session_candles.append(candle)
+
+        if not session_candles:
+            return {
+                "status": "UNAVAILABLE",
+                "vwap": None,
+                "volume_profile": [],
+                "message": "No current-session candles",
+            }
+
+        total_volume = 0.0
+        total_price_volume = 0.0
+        price_buckets = {}
+
+        for candle in session_candles:
+            high = float(candle["high"])
+            low = float(candle["low"])
+            close = float(candle["close"])
+            volume = float(candle.get("volume", 0) or 0)
+
+            typical_price = (
+                high + low + close
+            ) / 3.0
+
+            total_volume += volume
+            total_price_volume += (
+                typical_price * volume
+            )
+
+            bucket = round(
+                typical_price / 10
+            ) * 10
+
+            price_buckets[bucket] = (
+                price_buckets.get(bucket, 0)
+                + volume
+            )
+
+        vwap = (
+            total_price_volume / total_volume
+            if total_volume > 0
+            else None
+        )
+
+        profile = [
+            {
+                "price": price,
+                "volume": volume,
+            }
+            for price, volume in sorted(
+                price_buckets.items(),
+                key=lambda item: item[1],
+                reverse=True,
+            )[:10]
+        ]
+
+        return {
+            "status": "SUCCESS",
+            "vwap": vwap,
+            "volume_profile": profile,
+            "total_volume": total_volume,
+            "candle_count": len(session_candles),
+            "method": "Approximate 10-point price buckets",
+            "message": "Session VWAP calculated",
+        }
+
     except Exception as error:
         return {
             "status": "UNAVAILABLE",
-            "underlying": symbol,
-            "timeframe": timeframe,
+            "vwap": None,
+            "volume_profile": [],
             "message": str(error),
-            "candles": [],
-            "live": False,
-            "trading_signal_allowed": False,
         }
-
-
-# ---------------------------------------------------------
-# BACKWARD COMPATIBILITY
-# ---------------------------------------------------------
-
-def get_nifty_futures_candles(timeframe="15m"):
-    return get_index_futures_candles(
-        symbol="NIFTY",
-        timeframe=timeframe,
-    )
-
-
-def get_sensex_futures_candles(timeframe="15m"):
-    return get_index_futures_candles(
-        symbol="SENSEX",
-        timeframe=timeframe,
-    )
