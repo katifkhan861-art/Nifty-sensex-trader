@@ -13,9 +13,7 @@ from config import (
 def connect_angel():
     """
     Connect to Angel One SmartAPI.
-
-    Authentication tokens are stored in server memory only.
-    Never print or expose credentials or authentication tokens.
+    Credentials and authentication tokens are never logged.
     """
 
     credentials = {
@@ -33,63 +31,58 @@ def connect_angel():
 
     if missing:
         raise ValueError(
-            "Angel One credentials missing: "
+            "Missing Angel One configuration: "
             + ", ".join(missing)
         )
 
-    # Validate TOTP secret before attempting login.
-    try:
-        totp_generator = pyotp.TOTP(
-            ANGEL_TOTP_SECRET.strip()
-        )
-        totp_code = totp_generator.now()
+    api_key = ANGEL_API_KEY.strip()
+    client_code = ANGEL_CLIENT_CODE.strip()
+    password = ANGEL_PASSWORD.strip()
+    totp_secret = ANGEL_TOTP_SECRET.strip().replace(" ", "")
 
+    try:
+        totp_code = pyotp.TOTP(totp_secret).now()
     except Exception as exc:
-        raise ValueError(
-            "Invalid Angel One TOTP secret configuration"
+        raise RuntimeError(
+            "TOTP generation failed. Check TOTP secret."
         ) from exc
 
-    if not totp_code or len(totp_code) != 6:
-        raise RuntimeError(
-            "Could not generate a valid Angel One TOTP"
-        )
-
-    smart_api = SmartConnect(
-        api_key=ANGEL_API_KEY.strip()
-    )
-
-    # These attributes are also used by the option WebSocket module.
-    smart_api.api_key = ANGEL_API_KEY.strip()
-    smart_api.client_code = ANGEL_CLIENT_CODE.strip()
+    if len(totp_code) != 6 or not totp_code.isdigit():
+        raise RuntimeError("Invalid generated TOTP code")
 
     try:
+        smart_api = SmartConnect(api_key=api_key)
+
         session = smart_api.generateSession(
-            ANGEL_CLIENT_CODE.strip(),
-            ANGEL_PASSWORD.strip(),
+            client_code,
+            password,
             totp_code,
         )
 
     except Exception as exc:
+        # Show the real error without exposing credentials.
         raise RuntimeError(
-            "Angel One login request failed"
+            "Angel One authentication request failed: "
+            f"{type(exc).__name__}: {str(exc)[:300]}"
         ) from exc
 
     if not isinstance(session, dict):
-        raise RuntimeError(
-            "Invalid Angel One login response"
-        )
+        raise RuntimeError("Invalid Angel One session response")
 
     if session.get("status") is not True:
-        message = session.get("message") or "Login failed"
+        message = session.get("message") or "Login rejected"
+        error_code = session.get("errorcode") or "Unknown"
+
         raise RuntimeError(
-            f"Angel One login failed: {message}"
+            f"Angel One login rejected: {message}; "
+            f"error code: {error_code}"
         )
 
     session_data = session.get("data")
 
     if not isinstance(session_data, dict):
         raise RuntimeError(
-            "Angel One session data is missing"
+            "Angel One profile/session data unavailable"
         )
 
     jwt_token = session_data.get("jwtToken")
@@ -98,14 +91,17 @@ def connect_angel():
 
     if not jwt_token or not feed_token:
         raise RuntimeError(
-            "Angel One JWT token or Feed Token unavailable"
+            "Angel One JWT or Feed Token unavailable"
         )
 
-    # Keep authentication tokens in memory only.
+    # Keep tokens in memory only.
     smart_api.jwt_token = jwt_token
     smart_api.feed_token = feed_token
 
     if refresh_token:
         smart_api.refresh_token = refresh_token
+
+    smart_api.client_code = client_code
+    smart_api.api_key = api_key
 
     return smart_api
