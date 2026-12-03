@@ -117,6 +117,83 @@ def _get_session():
 
         return session
 
+def get_api():
+    """Return the cached Angel One SmartAPI session."""
+    return _get_session()
+
+
+def api_request(function):
+    """
+    Run an Angel One API function safely.
+    Compatible with institutional_data.py calls such as:
+    api_request(lambda: api.putCallRatio())
+    """
+    global _last_request_time, _rate_limit_until
+
+    with _request_lock:
+        now = time.time()
+
+        if now < _rate_limit_until:
+            raise RuntimeError(
+                "Angel One API cooldown active. Please retry later."
+            )
+
+        wait_time = (
+            REQUEST_MIN_GAP_SECONDS
+            - (now - _last_request_time)
+        )
+
+        if wait_time > 0:
+            time.sleep(wait_time)
+
+        try:
+            result = function()
+            _last_request_time = time.time()
+
+            if isinstance(result, dict):
+                message = str(
+                    result.get("message", "")
+                ).lower()
+
+                if (
+                    result.get("status") is False
+                    or "rate" in message
+                    or "access denied" in message
+                ):
+                    if (
+                        "rate" in message
+                        or "access denied" in message
+                    ):
+                        _rate_limit_until = (
+                            time.time()
+                            + RATE_LIMIT_COOLDOWN_SECONDS
+                        )
+
+                    raise RuntimeError(
+                        result.get(
+                            "message",
+                            "Angel One API request failed",
+                        )
+                    )
+
+            return result
+
+        except Exception as error:
+            _last_request_time = time.time()
+            message = str(error).lower()
+
+            if (
+                "rate" in message
+                or "access denied" in message
+                or "exceeding access rate" in message
+            ):
+                _rate_limit_until = (
+                    time.time()
+                    + RATE_LIMIT_COOLDOWN_SECONDS
+                )
+
+            raise
+
 
 def _api_request(method_name, *args, **kwargs):
     global _last_request_time, _rate_limit_until
