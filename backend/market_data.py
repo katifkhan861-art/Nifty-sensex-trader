@@ -205,6 +205,7 @@ def api_request(function):
             raise
 
 
+
 def _api_request(method_name, *args, **kwargs):
     global _last_request_time, _rate_limit_until
 
@@ -224,7 +225,13 @@ def _api_request(method_name, *args, **kwargs):
         if wait_time > 0:
             time.sleep(wait_time)
 
-        session = _get_session()
+        try:
+            session = _get_session()
+        except Exception as error:
+            raise RuntimeError(
+                f"ANGEL_LOGIN_ERROR: {type(error).__name__}: "
+                f"{str(error)[:300]}"
+            ) from error
 
         method = getattr(session, method_name, None)
 
@@ -238,22 +245,15 @@ def _api_request(method_name, *args, **kwargs):
             _last_request_time = time.time()
 
             if isinstance(result, dict):
-                message = str(
-                    result.get("message", "")
-                ).lower()
-
-                error_code = str(
-                    result.get("errorcode", "")
-                ).lower()
+                message = str(result.get("message", "")).lower()
 
                 if (
                     "rate" in message
                     or "access denied" in message
-                    or "access denied" in error_code
+                    or "exceeding access rate" in message
                 ):
                     _rate_limit_until = (
-                        time.time()
-                        + RATE_LIMIT_COOLDOWN_SECONDS
+                        time.time() + RATE_LIMIT_COOLDOWN_SECONDS
                     )
                     raise RuntimeError(
                         "Angel One rate limit reached"
@@ -263,7 +263,6 @@ def _api_request(method_name, *args, **kwargs):
 
         except Exception as error:
             _last_request_time = time.time()
-
             message = str(error).lower()
 
             if (
@@ -272,11 +271,14 @@ def _api_request(method_name, *args, **kwargs):
                 or "exceeding access rate" in message
             ):
                 _rate_limit_until = (
-                    time.time()
-                    + RATE_LIMIT_COOLDOWN_SECONDS
+                    time.time() + RATE_LIMIT_COOLDOWN_SECONDS
                 )
 
-            raise
+            raise RuntimeError(
+                f"ANGEL_API_METHOD_ERROR [{method_name}]: "
+                f"{type(error).__name__}: {str(error)[:300]}"
+            ) from error
+
 
 
 def _cache_get(cache, key, ttl):
