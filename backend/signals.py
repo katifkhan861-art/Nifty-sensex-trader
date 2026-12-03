@@ -2,6 +2,36 @@
 import math
 
 
+def _number(value):
+    try:
+        if value is None or value == "":
+            return None
+        result = float(value)
+        return result if math.isfinite(result) else None
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _wait(reason, volume_ratio=None, volume_signal=None):
+    return {
+        "signal": "WAIT",
+        "entry_price": None,
+        "stop_loss": None,
+        "target": None,
+        "target_1": None,
+        "target_2": None,
+        "exit": "No trade. Wait for confirmation.",
+        "risk_reward": "1:2",
+        "confidence": "LOW",
+        "reason": reason,
+        "volume_ratio": volume_ratio,
+        "volume_signal": volume_signal,
+        "trading_signal_allowed": False,
+        "entry_allowed": False,
+        "level_type": "INDEX_LEVELS_NOT_OPTION_PREMIUM",
+    }
+
+
 def generate_signal(
     price,
     ema_20,
@@ -15,181 +45,140 @@ def generate_signal(
     volume_signal=None,
 ):
     """
-    Conservative index-level CALL/PUT bias.
-    Entry, stop loss and target are index levels,
-    not option premiums.
+    Conservative index-level analysis.
+
+    IMPORTANT:
+    Entry, SL and targets are INDEX levels.
+    They are NOT option premium prices.
+    This function never places orders.
     """
 
     values = {
-        "price": price,
-        "ema_20": ema_20,
-        "ema_50": ema_50,
-        "rsi": rsi,
-        "macd": macd,
-        "macd_signal": macd_signal,
-        "atr": atr,
-        "adx": adx,
+        "price": _number(price),
+        "ema_20": _number(ema_20),
+        "ema_50": _number(ema_50),
+        "rsi": _number(rsi),
+        "macd": _number(macd),
+        "macd_signal": _number(macd_signal),
+        "atr": _number(atr),
+        "adx": _number(adx),
     }
 
-    try:
-        values = {
-            key: float(value)
-            for key, value in values.items()
-        }
+    if any(value is None for value in values.values()):
+        return _wait("Required indicator data is missing or invalid.")
 
-        if not all(math.isfinite(v) for v in values.values()):
-            raise ValueError("Non-finite indicator value")
+    price = values["price"]
+    ema_20 = values["ema_20"]
+    ema_50 = values["ema_50"]
+    rsi = values["rsi"]
+    macd = values["macd"]
+    macd_signal = values["macd_signal"]
+    atr = values["atr"]
+    adx = values["adx"]
 
-        price = values["price"]
-        ema_20 = values["ema_20"]
-        ema_50 = values["ema_50"]
-        rsi = values["rsi"]
-        macd = values["macd"]
-        macd_signal = values["macd_signal"]
-        atr = values["atr"]
-        adx = values["adx"]
+    if price <= 0 or atr <= 0:
+        return _wait("Price or ATR is invalid.")
 
-        if price <= 0 or atr <= 0:
-            raise ValueError("Invalid price or ATR")
+    if not 0 <= rsi <= 100 or adx < 0:
+        return _wait("RSI or ADX is outside valid range.")
 
-        if not 0 <= rsi <= 100 or adx < 0:
-            raise ValueError("Invalid RSI or ADX")
+    volume_ratio = _number(volume_ratio)
 
-        # Missing volume is NOT confirmation.
-        if volume_ratio is None:
-            return {
-                "signal": "WAIT",
-                "entry_price": None,
-                "stop_loss": None,
-                "target": None,
-                "exit": "Wait for futures volume data",
-                "risk_reward": "1:2",
-                "confidence": "LOW",
-                "reason": (
-                    "Futures volume confirmation unavailable. "
-                    "CALL/PUT signal blocked."
-                ),
-                "volume_ratio": None,
-                "volume_signal": volume_signal,
-                "trading_signal_allowed": False,
-            }
-
-        volume_ratio = float(volume_ratio)
-
-        if not math.isfinite(volume_ratio) or volume_ratio < 0:
-            raise ValueError("Invalid volume ratio")
-
-        if adx < 20:
-            return {
-                "signal": "WAIT",
-                "entry_price": None,
-                "stop_loss": None,
-                "target": None,
-                "exit": "Wait for stronger trend confirmation",
-                "risk_reward": "1:2",
-                "confidence": "LOW",
-                "reason": "ADX below 20: trend strength is weak.",
-                "volume_ratio": volume_ratio,
-                "volume_signal": volume_signal,
-                "trading_signal_allowed": False,
-            }
-
-        # Futures volume must be at least equal to
-        # the average of the previous 20 completed candles.
-        volume_confirmed = volume_ratio >= 1.0
-
-        bullish = (
-            price > ema_20
-            and ema_20 > ema_50
-            and macd > macd_signal
-            and 45 <= rsi <= 70
+    if volume_ratio is None:
+        return _wait(
+            "Futures volume confirmation unavailable. Signal blocked.",
+            volume_signal=volume_signal,
         )
 
-        bearish = (
-            price < ema_20
-            and ema_20 < ema_50
-            and macd < macd_signal
-            and 30 <= rsi <= 55
+    if volume_ratio < 0:
+        return _wait(
+            "Invalid futures volume ratio.",
+            volume_ratio,
+            volume_signal,
         )
 
-        if not volume_confirmed:
-            direction = "WAIT"
-            stop_loss = None
-            target = None
-            reason = (
-                "Futures volume is below the required average. "
-                "Volume confirmation failed."
-            )
+    if adx < 20:
+        return _wait(
+            "ADX below 20. Trend strength is weak.",
+            volume_ratio,
+            volume_signal,
+        )
 
-        elif bullish:
-            direction = "CALL BIAS"
-            stop_loss = price - atr
-            target = price + (2 * atr)
-            reason = (
-                "Price above EMA20 and EMA50, "
-                "MACD bullish, RSI supports upward momentum "
-                "and futures volume is confirmed."
-            )
+    if volume_ratio < 1.0:
+        return _wait(
+            "Futures volume is below the previous 20-candle average.",
+            volume_ratio,
+            volume_signal,
+        )
 
-        elif bearish:
-            direction = "PUT BIAS"
-            stop_loss = price + atr
-            target = price - (2 * atr)
-            reason = (
-                "Price below EMA20 and EMA50, "
-                "MACD bearish, RSI supports downward momentum "
-                "and futures volume is confirmed."
-            )
+    bullish = (
+        price > ema_20
+        and ema_20 > ema_50
+        and macd > macd_signal
+        and 45 <= rsi <= 70
+    )
 
-        else:
-            direction = "WAIT"
-            stop_loss = None
-            target = None
-            reason = "Indicators do not agree on one direction."
+    bearish = (
+        price < ema_20
+        and ema_20 < ema_50
+        and macd < macd_signal
+        and 30 <= rsi <= 55
+    )
 
-        if direction == "WAIT":
-            return {
-                "signal": "WAIT",
-                "entry_price": None,
-                "stop_loss": None,
-                "target": None,
-                "exit": "Wait for fresh confirmation",
-                "risk_reward": "1:2",
-                "confidence": "LOW",
-                "reason": reason,
-                "volume_ratio": volume_ratio,
-                "volume_signal": volume_signal,
-                "trading_signal_allowed": False,
-            }
+    if not bullish and not bearish:
+        return _wait(
+            "EMA, RSI and MACD do not confirm one direction.",
+            volume_ratio,
+            volume_signal,
+        )
 
-        return {
-            "signal": direction,
-            "entry_price": round(price, 2),
-            "stop_loss": round(stop_loss, 2),
-            "target": round(target, 2),
-            "exit": "Exit at target or stop loss",
-            "risk_reward": "1:2",
-            "confidence": "MEDIUM",
-            "reason": reason,
-            "volume_ratio": round(volume_ratio, 3),
-            "volume_signal": volume_signal,
-            "trading_signal_allowed": False,
-            "note": (
-                "These are index levels, not option premiums. "
-                "Confirm live data and higher timeframes before trading."
-            ),
-        }
+    if bullish:
+        direction = "CALL BIAS"
+        stop_loss = price - atr
+        target_1 = price + atr
+        target_2 = price + (2 * atr)
+        reason = (
+            "Bullish confirmation: price above EMA20 and EMA50, "
+            "MACD bullish, RSI supportive, ADX strong and futures "
+            "volume above its 20-candle average."
+        )
+    else:
+        direction = "PUT BIAS"
+        stop_loss = price + atr
+        target_1 = price - atr
+        target_2 = price - (2 * atr)
+        reason = (
+            "Bearish confirmation: price below EMA20 and EMA50, "
+            "MACD bearish, RSI supportive, ADX strong and futures "
+            "volume above its 20-candle average."
+        )
 
-    except (TypeError, ValueError, OverflowError) as error:
-        return {
-            "signal": "WAIT",
-            "entry_price": None,
-            "stop_loss": None,
-            "target": None,
-            "exit": "No trade",
-            "confidence": "LOW",
-            "reason": f"Invalid analysis data: {error}",
-            "volume_ratio": volume_ratio,
-            "volume_signal": volume_signal,
-            "trading_signal_allowed": False,
-        }
+    if min(price, stop_loss, target_1, target_2) <= 0:
+        return _wait(
+            "Calculated index levels are invalid.",
+            volume_ratio,
+            volume_signal,
+        )
+
+    return {
+        "signal": direction,
+        "entry_price": round(price, 2),
+        "stop_loss": round(stop_loss, 2),
+        "target": round(target_2, 2),
+        "target_1": round(target_1, 2),
+        "target_2": round(target_2, 2),
+        "exit": "Exit or review at stop-loss, Target 1 or Target 2.",
+        "risk_reward": "1:2",
+        "confidence": "MEDIUM",
+        "reason": reason,
+        "volume_ratio": round(volume_ratio, 3),
+        "volume_signal": volume_signal,
+        "trading_signal_allowed": False,
+        "entry_allowed": False,
+        "level_type": "INDEX_LEVELS_NOT_OPTION_PREMIUM",
+        "note": (
+            "These are index reference levels, not option premium "
+            "entry, stop-loss or targets. Confirm live quote freshness "
+            "and all timeframes before considering a trade."
+        ),
+    }
