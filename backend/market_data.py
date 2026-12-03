@@ -460,7 +460,7 @@ def _fetch_candles_range(
             )
 
         if response.get("status") is False:
-            raise RuntimeError(l
+            raise RuntimeError(
                 response.get(
                     "message",
                     "Historical candle request failed",
