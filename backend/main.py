@@ -152,12 +152,17 @@ def get_quote_freshness(data, current_time=None):
     }
 
 
+
 def get_quote_snapshot(symbol, current_time=None):
     current_time = current_time or now_ist()
+
     try:
         result = get_market_quote(symbol) or {}
     except Exception as exc:
-        result = {"connected": False, "message": safe_error(exc)}
+        result = {
+            "status": "DATA_UNAVAILABLE",
+            "message": safe_error(exc),
+        }
 
     if not isinstance(result, dict):
         result = {}
@@ -167,9 +172,18 @@ def get_quote_snapshot(symbol, current_time=None):
         data = {}
 
     price = safe_number(
-        data.get("ltp", data.get("last_traded_price", result.get("ltp")))
+        result.get("price")
+        or data.get("ltp")
+        or data.get("last_traded_price")
+        or result.get("ltp")
     )
-    connected = bool(result.get("connected")) and price is not None and price > 0
+
+    connected = (
+        result.get("status") == "QUOTE_RECEIVED"
+        and price is not None
+        and price > 0
+    )
+
     freshness = get_quote_freshness(result, current_time)
 
     return {
