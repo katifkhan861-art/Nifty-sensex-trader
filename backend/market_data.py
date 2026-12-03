@@ -1,4 +1,3 @@
-
 import copy
 import math
 import time
@@ -42,7 +41,7 @@ FUTURES_CACHE_TTL = {
     "1d": 3600,
 }
 
-QUOTE_CACHE_TTL = 30
+QUOTE_CACHE_TTL = 15
 SESSION_CACHE_TTL = 1200
 
 # SmartAPI request protection
@@ -95,7 +94,6 @@ def _valid_timeframe(timeframe):
     return timeframe
 
 
-
 def _get_session():
     global _session_obj, _session_time
 
@@ -123,7 +121,6 @@ def _get_session():
 
         _session_obj = session
         _session_time = now
-
         return session
 
 
@@ -205,7 +202,6 @@ def api_request(function):
             raise
 
 
-
 def _api_request(method_name, *args, **kwargs):
     global _last_request_time, _rate_limit_until
 
@@ -245,7 +241,9 @@ def _api_request(method_name, *args, **kwargs):
             _last_request_time = time.time()
 
             if isinstance(result, dict):
-                message = str(result.get("message", "")).lower()
+                message = str(
+                    result.get("message", "")
+                ).lower()
 
                 if (
                     "rate" in message
@@ -280,7 +278,6 @@ def _api_request(method_name, *args, **kwargs):
             ) from error
 
 
-
 def _cache_get(cache, key, ttl):
     with _cache_lock:
         item = cache.get(key)
@@ -310,7 +307,6 @@ def _normalize_timestamp(value):
 
     if isinstance(value, datetime):
         dt = value
-
     else:
         text = str(value).strip()
 
@@ -472,9 +468,7 @@ def _fetch_candles_range(
             )
 
         rows = response.get("data") or []
-
         all_rows.extend(rows)
-
         cursor = chunk_end
 
     return _clean_candles(all_rows)
@@ -484,7 +478,6 @@ def get_market_status():
     now = _now()
 
     is_weekday = now.weekday() < 5
-
     market_start = datetime_time(9, 15)
     market_end = datetime_time(15, 30)
 
@@ -527,9 +520,10 @@ def get_market_quote(symbol):
         config = SYMBOLS[symbol]
 
         try:
+            # Use the lighter LTP mode for the index quote request.
             response = _api_request(
                 "getMarketData",
-                "FULL",
+                "LTP",
                 {
                     "exchangeTokens": {
                         config["exchange"]: [
@@ -539,23 +533,46 @@ def get_market_quote(symbol):
                 },
             )
 
-            data = {}
+            if not isinstance(response, dict):
+                raise RuntimeError(
+                    "Invalid Angel One market quote response"
+                )
 
-            if isinstance(response, dict):
-                fetched = response.get("data") or {}
-                fetched_values = fetched.get("fetched") or []
+            if response.get("status") is False:
+                raise RuntimeError(
+                    response.get("message")
+                    or response.get("errorcode")
+                    or "Angel One rejected market quote request"
+                )
 
-                if fetched_values:
-                    data = fetched_values[0]
+            fetched = (
+                (response.get("data") or {}).get("fetched")
+                or []
+            )
+
+            if not fetched or not isinstance(fetched[0], dict):
+                raise RuntimeError(
+                    "Angel One returned no fetched quote data"
+                )
+
+            data = fetched[0]
 
             price = (
                 data.get("ltp")
                 or data.get("lastPrice")
+                or data.get("last_traded_price")
             )
 
             if price is None:
                 raise RuntimeError(
-                    "Quote price unavailable"
+                    "Quote price unavailable in Angel One response"
+                )
+
+            price = float(price)
+
+            if not math.isfinite(price) or price <= 0:
+                raise RuntimeError(
+                    "Angel One returned an invalid quote price"
                 )
 
             timestamp = (
@@ -568,12 +585,12 @@ def get_market_quote(symbol):
             result = {
                 "status": "QUOTE_RECEIVED",
                 "symbol": symbol,
-                "price": float(price),
+                "price": price,
                 "timestamp": _normalize_timestamp(timestamp),
                 "exchange": config["exchange"],
                 "live": False,
                 "message": (
-                    "Quote received. Verify timestamp "
+                    "LTP quote received. Verify exchange timestamp "
                     "before treating it as live."
                 ),
             }
@@ -593,7 +610,7 @@ def get_market_quote(symbol):
                 "price": None,
                 "timestamp": None,
                 "live": False,
-                "message": str(error),
+                "message": str(error)[:500],
             }
 
 
@@ -667,7 +684,7 @@ def get_historical_candles(symbol, timeframe="15m"):
                 "candle_count": 0,
                 "candles": [],
                 "live": False,
-                "message": str(error),
+                "message": str(error)[:500],
             }
 
 
@@ -739,7 +756,7 @@ def _get_futures_contract(symbol):
         except Exception as error:
             raise RuntimeError(
                 f"Futures contract unavailable: {error}"
-            )
+            ) from error
 
 
 def get_index_futures_candles(
@@ -816,7 +833,7 @@ def get_index_futures_candles(
                 "status": "UNAVAILABLE",
                 "underlying": symbol,
                 "timeframe": timeframe,
-                "message": str(error),
+                "message": str(error)[:500],
                 "candles": [],
                 "live": False,
                 "trading_signal_allowed": False,
@@ -847,7 +864,6 @@ def calculate_vwap_volume_profile(candles):
 
     try:
         today = _now().date()
-
         session_candles = []
 
         for candle in candles:
@@ -937,5 +953,5 @@ def calculate_vwap_volume_profile(candles):
             "status": "UNAVAILABLE",
             "vwap": None,
             "volume_profile": [],
-            "message": str(error),
+            "message": str(error)[:500],
         }
