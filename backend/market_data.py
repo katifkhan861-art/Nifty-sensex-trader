@@ -460,7 +460,7 @@ def _fetch_candles_range(
             )
 
         if response.get("status") is False:
-            raise RuntimeError(
+            raise RuntimeError(l
                 response.get(
                     "message",
                     "Historical candle request failed",
@@ -521,7 +521,7 @@ def get_market_quote(symbol):
 
         try:
             response = _api_request(
-                "getLtpData",
+                "ltpData",
                 config["exchange"],
                 config["tradingsymbol"],
                 config["token"],
