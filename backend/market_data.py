@@ -95,6 +95,7 @@ def _valid_timeframe(timeframe):
     return timeframe
 
 
+
 def _get_session():
     global _session_obj, _session_time
 
@@ -107,15 +108,24 @@ def _get_session():
         ):
             return _session_obj
 
-        session = connect_angel()
+        try:
+            session = connect_angel()
+        except Exception as exc:
+            raise RuntimeError(
+                "ANGEL_LOGIN_SESSION_ERROR: "
+                f"{type(exc).__name__}: {str(exc)[:300]}"
+            ) from exc
 
         if not session:
-            raise RuntimeError("Angel One session unavailable")
+            raise RuntimeError(
+                "ANGEL_LOGIN_SESSION_ERROR: Empty session"
+            )
 
         _session_obj = session
         _session_time = now
 
         return session
+
 
 def get_api():
     """Return the cached Angel One SmartAPI session."""
