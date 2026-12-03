@@ -520,66 +520,49 @@ def get_market_quote(symbol):
         config = SYMBOLS[symbol]
 
         try:
-            # Use the lighter LTP mode for the index quote request.
             response = _api_request(
-                "getMarketData",
-                "LTP",
-                {
-                    "exchangeTokens": {
-                        config["exchange"]: [
-                            config["token"]
-                        ]
-                    }
-                },
+                "getLtpData",
+                config["exchange"],
+                config["tradingsymbol"],
+                config["token"],
             )
 
             if not isinstance(response, dict):
                 raise RuntimeError(
-                    "Invalid Angel One market quote response"
+                    "Invalid Angel One LTP response"
                 )
 
-            if response.get("status") is False:
+            if response.get("status") is not True:
                 raise RuntimeError(
-                    response.get("message")
-                    or response.get("errorcode")
-                    or "Angel One rejected market quote request"
+                    "Angel One LTP rejected request: "
+                    + str(response.get("message", "Unknown error"))
+                    + " | "
+                    + str(response.get("errorcode", ""))
                 )
 
-            fetched = (
-                (response.get("data") or {}).get("fetched")
-                or []
-            )
+            data = response.get("data") or {}
 
-            if not fetched or not isinstance(fetched[0], dict):
+            if not isinstance(data, dict):
                 raise RuntimeError(
-                    "Angel One returned no fetched quote data"
+                    "Angel One LTP data missing"
                 )
 
-            data = fetched[0]
-
-            price = (
-                data.get("ltp")
-                or data.get("lastPrice")
-                or data.get("last_traded_price")
-            )
+            price = data.get("ltp")
 
             if price is None:
                 raise RuntimeError(
-                    "Quote price unavailable in Angel One response"
+                    "LTP price missing in response"
                 )
 
             price = float(price)
 
             if not math.isfinite(price) or price <= 0:
-                raise RuntimeError(
-                    "Angel One returned an invalid quote price"
-                )
+                raise RuntimeError("Invalid LTP price")
 
             timestamp = (
                 data.get("exchange_timestamp")
                 or data.get("exchangeTimestamp")
                 or data.get("timestamp")
-                or data.get("lastTradedTime")
             )
 
             result = {
@@ -589,18 +572,10 @@ def get_market_quote(symbol):
                 "timestamp": _normalize_timestamp(timestamp),
                 "exchange": config["exchange"],
                 "live": False,
-                "message": (
-                    "LTP quote received. Verify exchange timestamp "
-                    "before treating it as live."
-                ),
+                "message": "LTP API quote received; verify timestamp",
             }
 
-            _cache_set(
-                _quote_cache,
-                symbol,
-                result,
-            )
-
+            _cache_set(_quote_cache, symbol, result)
             return result
 
         except Exception as error:
@@ -612,7 +587,6 @@ def get_market_quote(symbol):
                 "live": False,
                 "message": str(error)[:500],
             }
-
 
 def get_historical_candles(symbol, timeframe="15m"):
     symbol = _valid_symbol(symbol)
