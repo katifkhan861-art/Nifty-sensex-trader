@@ -244,41 +244,67 @@ def health():
 @app.get("/api/status")
 def status():
     current_time = now_ist()
+
     try:
         broker = get_market_status() or {}
         if not isinstance(broker, dict):
             broker = {}
     except Exception as exc:
-        broker = {"connected": False, "mode": "ERROR", "message": safe_error(exc)}
+        broker = {
+            "connected": False,
+            "mode": "ERROR",
+            "message": safe_error(exc),
+        }
 
     markets = {}
+
     for symbol in SUPPORTED_SYMBOLS:
         quote = get_quote_snapshot(symbol, current_time)
+        raw = quote.get("raw") or {}
+
+        if not isinstance(raw, dict):
+            raw = {}
+
+        quote_ok = (
+            quote.get("connected") is True
+            and quote.get("price") is not None
+        )
+
         markets[symbol] = {
-            "status": "QUOTE_RECEIVED" if quote["connected"] else "DATA_UNAVAILABLE",
-            "price": quote["price"],
-            "quote_freshness": quote["freshness"],
+            "status": "QUOTE_RECEIVED" if quote_ok else "DATA_UNAVAILABLE",
+            "price": quote.get("price"),
+            "quote_freshness": quote.get("freshness"),
+            "message": raw.get("message", "No message returned"),
         }
 
     broker_connected = all(
-    markets[s]["status"] == "QUOTE_RECEIVED"
-    for s in SUPPORTED_SYMBOLS
+        markets[s]["status"] == "QUOTE_RECEIVED"
+        for s in SUPPORTED_SYMBOLS
     )
-    quote_data_available = all(
-        markets[s]["status"] == "QUOTE_RECEIVED" for s in SUPPORTED_SYMBOLS
-    )
+
+    quote_data_available = broker_connected
+
     all_quotes_fresh = all(
-        markets[s]["quote_freshness"]["fresh"] for s in SUPPORTED_SYMBOLS
+        markets[s]["quote_freshness"]["fresh"]
+        for s in SUPPORTED_SYMBOLS
     )
+
     session_open = market_is_open(current_time)
+
     live_data = (
-        broker_connected and quote_data_available
-        and all_quotes_fresh and session_open
+        broker_connected
+        and quote_data_available
+        and all_quotes_fresh
+        and session_open
     )
 
     return {
-        "mode": broker.get("mode", "DEMO"),
-        "message": broker.get("message", "Connection check completed"),
+        "mode": "BROKER_CONNECTED" if broker_connected else "DEMO",
+        "message": (
+            "Both index quotes received"
+            if broker_connected
+            else "Angel One quote request failed. Check market messages."
+        ),
         "nifty": markets["NIFTY"]["status"],
         "sensex": markets["SENSEX"]["status"],
         "markets": markets,
@@ -295,19 +321,6 @@ def status():
         ),
     }
 
-
-@app.get("/api/market/overview")
-def market_overview():
-    current_time = now_ist()
-    markets = {}
-    for symbol in SUPPORTED_SYMBOLS:
-        quote = get_quote_snapshot(symbol, current_time)
-        markets[symbol] = {
-            "price": quote["price"] if quote["connected"] else None,
-            "mode": "BROKER_CONNECTED" if quote["connected"] else "DATA_UNAVAILABLE",
-            "quote_freshness": quote["freshness"],
-        }
-    return {"markets": markets, "updated_at": current_time.isoformat()}
 
 
 # ---------------------------------------------------------------------
