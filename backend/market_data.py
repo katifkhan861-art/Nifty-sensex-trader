@@ -34,6 +34,21 @@ _api = None
 _api_time = 0
 _api_lock = Lock()
 
+# Prevent duplicate simultaneous requests for the same cache key.
+_key_locks = {}
+_key_locks_guard = Lock()
+
+
+def _get_key_lock(key):
+    with _key_locks_guard:
+        lock = _key_locks.get(key)
+
+        if lock is None:
+            lock = Lock()
+            _key_locks[key] = lock
+
+        return lock
+
 # Serialize SmartAPI requests
 _request_lock = Lock()
 _last_request = 0.0
@@ -569,6 +584,7 @@ def _fetch_candles_range(
 # NIFTY / SENSEX HISTORICAL CANDLES
 # ---------------------------------------------------------
 
+
 def get_historical_candles(
     symbol="NIFTY",
     timeframe="15m",
@@ -581,11 +597,7 @@ def get_historical_candles(
     if timeframe not in INTERVALS:
         raise ValueError("Unsupported timeframe")
 
-    cache_key = (
-        "candles",
-        symbol,
-        timeframe,
-    )
+    cache_key = ("candles", symbol, timeframe)
 
     cached = _cache_get(
         cache_key,
@@ -595,34 +607,46 @@ def get_historical_candles(
     if cached is not None:
         return cached
 
-    item = SYMBOLS[symbol]
+    # Only one request for this symbol/timeframe at a time.
+    with _get_key_lock(cache_key):
 
-    days = {
-        "15m": 90,
-        "1h": 90,
-        "1d": 365,
-    }[timeframe]
-
-    end_date = datetime.now(IST)
-    start_date = end_date - timedelta(days=days)
-
-    candles = _fetch_candles_range(
-        item["exchange"],
-        item["token"],
-        timeframe,
-        start_date,
-        end_date,
-    )
-
-    if not candles:
-        raise RuntimeError(
-            f"No historical candles received for "
-            f"{symbol} {timeframe}"
+        # Check cache again after acquiring the lock.
+        cached = _cache_get(
+            cache_key,
+            CANDLE_CACHE_SECONDS[timeframe],
         )
 
-    _cache_set(cache_key, candles)
+        if cached is not None:
+            return cached
 
-    return candles
+        item = SYMBOLS[symbol]
+
+        days = {
+            "15m": 90,
+            "1h": 90,
+            "1d": 365,
+        }[timeframe]
+
+        end_date = datetime.now(IST)
+        start_date = end_date - timedelta(days=days)
+
+        candles = _fetch_candles_range(
+            item["exchange"],
+            item["token"],
+            timeframe,
+            start_date,
+            end_date,
+        )
+
+        if not candles:
+            raise RuntimeError(
+                f"No historical candles received for "
+                f"{symbol} {timeframe}"
+            )
+
+        _cache_set(cache_key, candles)
+
+        return candles
 
 
 # ---------------------------------------------------------
@@ -1002,15 +1026,14 @@ def _get_cached_futures_contract(symbol="NIFTY"):
 # GENERIC NIFTY / SENSEX FUTURES HISTORICAL CANDLES
 # ---------------------------------------------------------
 
+
 def get_index_futures_candles(
     symbol="NIFTY",
     timeframe="15m",
 ):
     """
-    Fetch historical futures candles for NIFTY or SENSEX.
-
+    Historical futures candles for NIFTY and SENSEX.
     Futures volume remains separate from index candles.
-    This function does not create a live trading signal.
     """
 
     symbol = str(symbol).upper().strip()
@@ -1035,84 +1058,106 @@ def get_index_futures_candles(
     if cached is not None:
         return cached
 
-    try:
-        contract = _get_cached_futures_contract(symbol)
+    with _get_key_lock(cache_key):
 
-        if (
-            not isinstance(contract, dict)
-            or contract.get("status") != "SUCCESS"
-        ):
-            message = (
-                contract.get(
-                    "message",
-                    "Futures contract unavailable",
+        # Recheck after waiting for another request.
+        cached = _cache_get(
+            cache_key,
+            FUTURES_CANDLE_CACHE_SECONDS[timeframe],
+        )
+
+        if cached is not None:
+            return cached
+
+        try:
+            contract = _get_cached_futures_contract(symbol)
+
+            if (
+                not isinstance(contract, dict)
+                or contract.get("status") != "SUCCESS"
+            ):
+                message = (
+                    contract.get(
+                        "message",
+                        "Futures contract unavailable",
+                    )
+                    if isinstance(contract, dict)
+                    else "Invalid futures contract response"
                 )
-                if isinstance(contract, dict)
-                else "Invalid futures contract response"
+
+                return {
+                    "status": "UNAVAILABLE",
+                    "underlying": symbol,
+                    "timeframe": timeframe,
+                    "message": message,
+                    "candles": [],
+                    "live": False,
+                    "trading_signal_allowed": False,
+                }
+
+            days = {
+                "15m": 90,
+                "1h": 90,
+                "1d": 365,
+            }[timeframe]
+
+            end_date = datetime.now(IST)
+            start_date = end_date - timedelta(days=days)
+
+            exchange = contract["exchange"]
+
+            candles = _fetch_candles_range(
+                exchange,
+                contract["token"],
+                timeframe,
+                start_date,
+                end_date,
             )
 
+            total_volume = sum(
+                max(0, candle["volume"])
+                for candle in candles
+            )
+
+            result = {
+                "status": (
+                    "SUCCESS"
+                    if candles
+                    else "UNAVAILABLE"
+                ),
+                "underlying": symbol,
+                "symbol": contract["tradingsymbol"],
+                "token": contract["token"],
+                "exchange": exchange,
+                "expiry": contract["expiry"],
+                "timeframe": timeframe,
+                "candle_count": len(candles),
+                "candles": candles,
+                "total_volume": total_volume,
+                "live": False,
+                "trading_signal_allowed": False,
+                "updated_at": datetime.now(IST).isoformat(),
+                "note": (
+                    "Historical futures candles and volume only. "
+                    "Not a live futures quote or option premium."
+                ),
+            }
+
+            if candles:
+                _cache_set(cache_key, result)
+
+            return result
+
+        except Exception as error:
             return {
                 "status": "UNAVAILABLE",
                 "underlying": symbol,
                 "timeframe": timeframe,
-                "message": message,
+                "message": str(error),
                 "candles": [],
                 "live": False,
                 "trading_signal_allowed": False,
             }
-
-        days = {
-            "15m": 90,
-            "1h": 90,
-            "1d": 365,
-        }[timeframe]
-
-        end_date = datetime.now(IST)
-        start_date = end_date - timedelta(days=days)
-
-        exchange = contract["exchange"]
-
-        candles = _fetch_candles_range(
-            exchange,
-            contract["token"],
-            timeframe,
-            start_date,
-            end_date,
-        )
-
-        total_volume = sum(
-            max(0, candle["volume"])
-            for candle in candles
-        )
-
-        result = {
-            "status": (
-                "SUCCESS"
-                if candles
-                else "UNAVAILABLE"
-            ),
-            "underlying": symbol,
-            "symbol": contract["tradingsymbol"],
-            "token": contract["token"],
-            "exchange": exchange,
-            "expiry": contract["expiry"],
-            "timeframe": timeframe,
-            "candle_count": len(candles),
-            "candles": candles,
-            "total_volume": total_volume,
-            "live": False,
-            "trading_signal_allowed": False,
-            "updated_at": datetime.now(IST).isoformat(),
-            "note": (
-                "Historical futures candles and volume only. "
-                "Not a live futures quote or option premium."
-            ),
-        }
-
-        if candles:
-            _cache_set(cache_key, result)
-
-        return result
 
     except Exception as error:
         return {
