@@ -260,7 +260,10 @@ def status():
             "quote_freshness": quote["freshness"],
         }
 
-    broker_connected = bool(broker.get("connected"))
+    broker_connected = all(
+    markets[s]["status"] == "QUOTE_RECEIVED"
+    for s in SUPPORTED_SYMBOLS
+    )
     quote_data_available = all(
         markets[s]["status"] == "QUOTE_RECEIVED" for s in SUPPORTED_SYMBOLS
     )
