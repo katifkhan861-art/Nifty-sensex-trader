@@ -37,17 +37,19 @@ from smartapi_client import connect_angel
 IST = ZoneInfo("Asia/Kolkata")
 APP_TITLE = "NIFTY SENSEX Trading API"
 SUPPORTED_SYMBOLS = ("NIFTY", "SENSEX")
-TIMEFRAME_LABELS = {
-    "15m": "15 Minute",
-    "1h": "1 Hour",
-    "1d": "Daily",
-}
+TIMEFRAME_LABELS = {"15m": "15 Minute", "1h": "1 Hour", "1d": "Daily"}
 QUOTE_MAX_AGE_SECONDS = 180
 QUOTE_FUTURE_TOLERANCE_SECONDS = 60
 
 ANALYSIS_CACHE = {}
 ANALYSIS_CACHE_LOCK = RLock()
+ANALYSIS_KEY_LOCKS = {}
 ANALYSIS_CACHE_TTL = {"15m": 300, "1h": 900, "1d": 3600}
+
+INSTITUTIONAL_SUMMARY_CACHE = {}
+INSTITUTIONAL_CACHE_LOCK = RLock()
+INSTITUTIONAL_CACHE_TTL = 300
+
 MOOD_HISTORY = {}
 ALERT_STATE = {}
 
@@ -67,6 +69,7 @@ GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
 # ---------------------------------------------------------------------
 # Common helpers
 # ---------------------------------------------------------------------
+
 def now_ist():
     return datetime.now(IST)
 
@@ -93,7 +96,9 @@ def parse_datetime(value):
                 stamp /= 1000
             return datetime.fromtimestamp(stamp, tz=IST)
 
-        parsed = datetime.fromisoformat(str(value).strip().replace("Z", "+00:00"))
+        parsed = datetime.fromisoformat(
+            str(value).strip().replace("Z", "+00:00")
+        )
         if parsed.tzinfo is None:
             parsed = parsed.replace(tzinfo=IST)
         return parsed.astimezone(IST)
@@ -136,6 +141,7 @@ def get_quote_freshness(data, current_time=None):
             "age_seconds": round(age, 2),
             "fresh": False,
         }
+
     age = max(0, age)
     fresh = age <= QUOTE_MAX_AGE_SECONDS
     return {
@@ -151,7 +157,7 @@ def get_quote_snapshot(symbol, current_time=None):
     try:
         result = get_market_quote(symbol) or {}
     except Exception as exc:
-        result = {"connected": False, "message": str(exc)}
+        result = {"connected": False, "message": safe_error(exc)}
 
     if not isinstance(result, dict):
         result = {}
@@ -165,6 +171,7 @@ def get_quote_snapshot(symbol, current_time=None):
     )
     connected = bool(result.get("connected")) and price is not None and price > 0
     freshness = get_quote_freshness(result, current_time)
+
     return {
         "connected": connected,
         "price": price,
@@ -197,13 +204,13 @@ def validate_timeframe(timeframe):
 
 
 def safe_error(exc):
-    # Avoid returning credentials, request headers, or full upstream payloads.
     return str(exc)[:500]
 
 
 # ---------------------------------------------------------------------
 # Home, health, status, overview
 # ---------------------------------------------------------------------
+
 @app.get("/", include_in_schema=False)
 def home():
     if FRONTEND_FILE.is_file():
@@ -287,11 +294,13 @@ def market_overview():
 
 
 # ---------------------------------------------------------------------
-# Closed candle filtering and timeframe analysis
+# Closed candle filtering
 # ---------------------------------------------------------------------
+
 def get_closed_candles(candles, timeframe):
     if timeframe not in ("15m", "1h", "1d"):
         raise ValueError("Unsupported timeframe")
+
     durations = {"15m": timedelta(minutes=15), "1h": timedelta(hours=1)}
     current_time = now_ist()
     closed = []
@@ -299,34 +308,41 @@ def get_closed_candles(candles, timeframe):
     for candle in candles or []:
         if not isinstance(candle, dict):
             continue
+
         candle_time = parse_datetime(candle.get("time"))
         if candle_time is None:
             continue
+
         market_close = datetime.combine(
             candle_time.date(), time(15, 30), tzinfo=IST
         )
+
         if timeframe == "1d":
             candle_end = market_close
         else:
             candle_end = min(candle_time + durations[timeframe], market_close)
+
         if candle_end <= current_time:
             closed.append(candle)
 
-    closed.sort(key=lambda item: parse_datetime(item.get("time")) or datetime.min.replace(tzinfo=IST))
+    closed.sort(
+        key=lambda item: (
+            parse_datetime(item.get("time"))
+            or datetime.min.replace(tzinfo=IST)
+        )
+    )
+
     if not closed:
         raise RuntimeError(f"No completed candles available for {timeframe}")
+
     return closed
 
 
+# ---------------------------------------------------------------------
+# Futures volume confirmation
+# ---------------------------------------------------------------------
+
 def get_futures_volume_confirmation(symbol, timeframe, index_candles):
-    """
-    Confirm futures volume using the latest common completed candle
-    between index and futures data.
-
-    Uses the matched futures candle and its previous 20 completed
-    futures candles. This is historical candle volume, not tick volume.
-    """
-
     result = {
         "status": "UNAVAILABLE",
         "confirmed": False,
@@ -346,7 +362,6 @@ def get_futures_volume_confirmation(symbol, timeframe, index_candles):
             return result
 
         futures_data = get_index_futures_candles(symbol, timeframe)
-
         if not isinstance(futures_data, dict):
             result["note"] = "Invalid futures data response."
             return result
@@ -361,20 +376,13 @@ def get_futures_volume_confirmation(symbol, timeframe, index_candles):
             return result
 
         futures_candles = get_closed_candles(
-            futures_data.get("candles") or [],
-            timeframe,
+            futures_data.get("candles") or [], timeframe
         )
-
-        closed_index = get_closed_candles(
-            index_candles or [],
-            timeframe,
-        )
+        closed_index = get_closed_candles(index_candles or [], timeframe)
 
         if len(futures_candles) < 21:
             result["status"] = "INSUFFICIENT_DATA"
-            result["note"] = (
-                "At least 21 completed futures candles are required."
-            )
+            result["note"] = "At least 21 completed futures candles are required."
             return result
 
         if not closed_index:
@@ -384,21 +392,13 @@ def get_futures_volume_confirmation(symbol, timeframe, index_candles):
 
         def candle_key(candle):
             candle_time = parse_datetime(candle.get("time"))
-
             if candle_time is None:
                 return None
+            return candle_time.date() if timeframe == "1d" else candle_time
 
-            if timeframe == "1d":
-                return candle_time.date()
-
-            return candle_time
-
-        # Build timestamp lookup for both candle series.
         futures_map = {}
-
         for position, candle in enumerate(futures_candles):
             key = candle_key(candle)
-
             if key is not None:
                 futures_map[key] = position
 
@@ -409,7 +409,6 @@ def get_futures_volume_confirmation(symbol, timeframe, index_candles):
         }
 
         common_keys = set(futures_map.keys()) & index_keys
-
         if not common_keys:
             result["status"] = "MISALIGNED"
             result["note"] = (
@@ -418,19 +417,13 @@ def get_futures_volume_confirmation(symbol, timeframe, index_candles):
             )
             return result
 
-        # Use the latest common completed candle.
         matched_key = max(common_keys)
         matched_position = futures_map[matched_key]
         matched_candle = futures_candles[matched_position]
 
         matched_time = parse_datetime(matched_candle.get("time"))
-
-        latest_futures_time = parse_datetime(
-            futures_candles[-1].get("time")
-        )
-        latest_index_time = parse_datetime(
-            closed_index[-1].get("time")
-        )
+        latest_futures_time = parse_datetime(futures_candles[-1].get("time"))
+        latest_index_time = parse_datetime(closed_index[-1].get("time"))
 
         if (
             matched_time is None
@@ -441,26 +434,19 @@ def get_futures_volume_confirmation(symbol, timeframe, index_candles):
             result["note"] = "Candle timestamps could not be verified."
             return result
 
-        # Reject stale or excessively delayed data.
         if timeframe == "1d":
             latest_gap_days = abs(
                 (latest_futures_time.date() - latest_index_time.date()).days
             )
-
             if latest_gap_days > 3:
                 result["status"] = "MISALIGNED"
                 result["note"] = "Index and futures daily data are too far apart."
                 return result
         else:
-            interval_seconds = {
-                "15m": 15 * 60,
-                "1h": 60 * 60,
-            }[timeframe]
-
+            interval_seconds = {"15m": 900, "1h": 3600}[timeframe]
             latest_gap_seconds = abs(
                 (latest_futures_time - latest_index_time).total_seconds()
             )
-
             if latest_gap_seconds > interval_seconds:
                 result["status"] = "MISALIGNED"
                 result["note"] = (
@@ -468,7 +454,6 @@ def get_futures_volume_confirmation(symbol, timeframe, index_candles):
                 )
                 return result
 
-        # Need 20 completed futures candles before the matched candle.
         if matched_position < 20:
             result["status"] = "INSUFFICIENT_DATA"
             result["note"] = (
@@ -477,14 +462,10 @@ def get_futures_volume_confirmation(symbol, timeframe, index_candles):
             )
             return result
 
-        current_volume = safe_number(
-            matched_candle.get("volume")
-        )
-
+        current_volume = safe_number(matched_candle.get("volume"))
         previous_candles = futures_candles[
             matched_position - 20:matched_position
         ]
-
         previous_volumes = [
             safe_number(candle.get("volume"))
             for candle in previous_candles
@@ -492,31 +473,21 @@ def get_futures_volume_confirmation(symbol, timeframe, index_candles):
 
         if current_volume is None or current_volume <= 0:
             result["status"] = "INVALID_VOLUME"
-            result["note"] = (
-                "Matched futures candle has no valid volume."
-            )
+            result["note"] = "Matched futures candle has no valid volume."
             return result
 
         if (
             len(previous_volumes) != 20
-            or any(
-                value is None or value < 0
-                for value in previous_volumes
-            )
+            or any(value is None or value < 0 for value in previous_volumes)
         ):
             result["status"] = "INVALID_VOLUME"
-            result["note"] = (
-                "Previous 20 futures candle volumes are incomplete."
-            )
+            result["note"] = "Previous 20 futures candle volumes are incomplete."
             return result
 
         average_volume = sum(previous_volumes) / 20
-
         if average_volume <= 0:
             result["status"] = "INVALID_AVERAGE"
-            result["note"] = (
-                "Previous 20-candle average volume is zero."
-            )
+            result["note"] = "Previous 20-candle average volume is zero."
             return result
 
         ratio = current_volume / average_volume
@@ -528,9 +499,7 @@ def get_futures_volume_confirmation(symbol, timeframe, index_candles):
             "volume": current_volume,
             "average_volume_20": round(average_volume, 2),
             "volume_ratio": round(ratio, 3),
-            "volume_signal": (
-                "CONFIRMED" if confirmed else "LOW_VOLUME"
-            ),
+            "volume_signal": "CONFIRMED" if confirmed else "LOW_VOLUME",
             "candle_time": matched_time.isoformat(),
             "note": (
                 "Volume calculated from the latest common completed "
@@ -539,7 +508,6 @@ def get_futures_volume_confirmation(symbol, timeframe, index_candles):
                 "not real-time tick volume."
             ),
         })
-
         return result
 
     except Exception as exc:
@@ -548,37 +516,47 @@ def get_futures_volume_confirmation(symbol, timeframe, index_candles):
         return result
 
 
-def analyze_timeframe(symbol, timeframe):
-    symbol = normalize_symbol(symbol)
-    timeframe = validate_timeframe(timeframe)
-    cache_key = (symbol, timeframe)
+# ---------------------------------------------------------------------
+# Timeframe analysis with cache and single-flight lock
+# ---------------------------------------------------------------------
 
-    with ANALYSIS_CACHE_LOCK:
-        cached = ANALYSIS_CACHE.get(cache_key)
-        if cached and time_module.monotonic() - cached["saved_at"] < ANALYSIS_CACHE_TTL[timeframe]:
-            return copy.deepcopy(cached["data"])
-
+def _analyze_timeframe_uncached(symbol, timeframe):
     candles = get_historical_candles(symbol, timeframe)
     if not candles:
-        raise RuntimeError(f"No historical candles available for {symbol} {timeframe}")
+        raise RuntimeError(
+            f"No historical candles available for {symbol} {timeframe}"
+        )
 
     candles = get_closed_candles(candles, timeframe)
     indicators = calculate_indicators(candles)
+
     if not isinstance(indicators, dict) or indicators.get("error"):
         raise RuntimeError(
             indicators.get("error", "Invalid indicator response")
-            if isinstance(indicators, dict) else "Invalid indicator response"
+            if isinstance(indicators, dict)
+            else "Invalid indicator response"
         )
 
-    required = ("close", "ema_20", "ema_50", "rsi", "macd", "macd_signal", "atr", "adx")
-    values = {key: safe_number(indicators.get(key)) for key in required}
+    required = (
+        "close", "ema_20", "ema_50", "rsi",
+        "macd", "macd_signal", "atr", "adx",
+    )
+    values = {
+        key: safe_number(indicators.get(key))
+        for key in required
+    }
     missing = [key for key, value in values.items() if value is None]
     if missing:
         raise RuntimeError("Invalid or missing indicators: " + ", ".join(missing))
 
-    price, ema20, ema50 = values["close"], values["ema_20"], values["ema_50"]
-    rsi, macd, macd_signal = values["rsi"], values["macd"], values["macd_signal"]
-    atr, adx = values["atr"], values["adx"]
+    price = values["close"]
+    ema20 = values["ema_20"]
+    ema50 = values["ema_50"]
+    rsi = values["rsi"]
+    macd = values["macd"]
+    macd_signal = values["macd_signal"]
+    atr = values["atr"]
+    adx = values["adx"]
 
     if price <= 0 or atr <= 0 or not 0 <= rsi <= 100 or adx < 0:
         raise RuntimeError("Indicator values are outside valid ranges")
@@ -586,7 +564,6 @@ def analyze_timeframe(symbol, timeframe):
     volume_confirmation = get_futures_volume_confirmation(
         symbol, timeframe, candles
     )
-
     volume_ratio = safe_number(volume_confirmation.get("volume_ratio"))
     volume_signal = volume_confirmation.get("volume_signal", "UNAVAILABLE")
 
@@ -613,7 +590,10 @@ def analyze_timeframe(symbol, timeframe):
         signal.update({
             "signal": "WAIT",
             "action": "WAIT",
-            "reason": "Futures volume confirmation not available or below average.",
+            "reason": (
+                "Futures volume confirmation not available "
+                "or below average."
+            ),
             "trading_signal_allowed": False,
         })
 
@@ -624,7 +604,7 @@ def analyze_timeframe(symbol, timeframe):
     else:
         direction = "NEUTRAL"
 
-    result = {
+    return {
         "timeframe": timeframe,
         "direction": direction,
         "price": price,
@@ -647,26 +627,54 @@ def analyze_timeframe(symbol, timeframe):
         "candle_confirmation": "CLOSED_CANDLES_ONLY",
     }
 
+
+def analyze_timeframe(symbol, timeframe):
+    symbol = normalize_symbol(symbol)
+    timeframe = validate_timeframe(timeframe)
+    cache_key = (symbol, timeframe)
+
     with ANALYSIS_CACHE_LOCK:
-        ANALYSIS_CACHE[cache_key] = {
-            "saved_at": time_module.monotonic(),
-            "data": copy.deepcopy(result),
-        }
+        key_lock = ANALYSIS_KEY_LOCKS.get(cache_key)
+        if key_lock is None:
+            key_lock = RLock()
+            ANALYSIS_KEY_LOCKS[cache_key] = key_lock
 
-    return result
+    # Prevent simultaneous duplicate upstream fetches for the same timeframe.
+    with key_lock:
+        with ANALYSIS_CACHE_LOCK:
+            cached = ANALYSIS_CACHE.get(cache_key)
+            if (
+                cached
+                and time_module.monotonic() - cached["saved_at"]
+                < ANALYSIS_CACHE_TTL[timeframe]
+            ):
+                return copy.deepcopy(cached["data"])
 
+        result = _analyze_timeframe_uncached(symbol, timeframe)
 
+        with ANALYSIS_CACHE_LOCK:
+            ANALYSIS_CACHE[cache_key] = {
+                "saved_at": time_module.monotonic(),
+                "data": copy.deepcopy(result),
+            }
+
+        return result
 
 
 # ---------------------------------------------------------------------
 # Institutional summaries
 # ---------------------------------------------------------------------
+
 def build_participant_summary(participant_data):
     if not isinstance(participant_data, dict):
-        return {"status": "UNAVAILABLE", "note": "Participant data unavailable."}
+        return {
+            "status": "UNAVAILABLE",
+            "note": "Participant data unavailable.",
+        }
 
     status_value = participant_data.get("status", "UNAVAILABLE")
     rows = participant_data.get("data") or []
+
     if status_value != "CONNECTED" or not isinstance(rows, list) or not rows:
         return {
             "status": status_value,
@@ -676,21 +684,38 @@ def build_participant_summary(participant_data):
         }
 
     participants = {}
+
     for row in rows:
         if not isinstance(row, dict):
             continue
+
         name = str(row.get("participant", "")).upper().strip()
         if name not in ("FII", "DII", "PRO", "CLIENT"):
             continue
+
         long_value = safe_number(row.get("future_index_long"))
         short_value = safe_number(row.get("future_index_short"))
-        total = long_value + short_value if long_value is not None and short_value is not None else None
+        total = (
+            long_value + short_value
+            if long_value is not None and short_value is not None
+            else None
+        )
+
         participants[name] = {
             "future_index_long": long_value,
             "future_index_short": short_value,
-            "long_percent": round(long_value / total * 100, 2) if total and long_value is not None else None,
-            "short_percent": round(short_value / total * 100, 2) if total and short_value is not None else None,
-            "long_short_ratio": round(long_value / short_value, 2) if short_value and long_value is not None else None,
+            "long_percent": (
+                round(long_value / total * 100, 2)
+                if total and long_value is not None else None
+            ),
+            "short_percent": (
+                round(short_value / total * 100, 2)
+                if total and short_value is not None else None
+            ),
+            "long_short_ratio": (
+                round(long_value / short_value, 2)
+                if short_value and long_value is not None else None
+            ),
             "net_index_futures": safe_number(row.get("net_index_futures")),
             "net_stock_futures": safe_number(row.get("net_stock_futures")),
             "net_index_options": safe_number(row.get("net_index_options")),
@@ -701,10 +726,15 @@ def build_participant_summary(participant_data):
     def position(value):
         if value is None:
             return "UNKNOWN"
-        return "NET_LONG" if value > 0 else "NET_SHORT" if value < 0 else "NEUTRAL"
+        if value > 0:
+            return "NET_LONG"
+        if value < 0:
+            return "NET_SHORT"
+        return "NEUTRAL"
 
     fii_net = participants.get("FII", {}).get("net_index_futures")
     dii_net = participants.get("DII", {}).get("net_index_futures")
+
     return {
         "status": "CONNECTED",
         "date": participant_data.get("date"),
@@ -724,77 +754,128 @@ def build_participant_summary(participant_data):
     }
 
 
+def build_institutional_summary_from_data(data):
+    if not isinstance(data, dict):
+        raise RuntimeError("Invalid institutional data response")
+
+    fii_data = data.get("fii_dii") or {}
+    rows = fii_data.get("data") or []
+    fii_net = None
+    dii_net = None
+    report_date = None
+
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+
+        category = str(row.get("category", "")).upper()
+        net = safe_number(row.get("net_value_cr"))
+        if net is None:
+            continue
+
+        if "FII" in category or "FPI" in category:
+            fii_net = net
+            report_date = row.get("date") or report_date
+        elif "DII" in category:
+            dii_net = net
+            report_date = row.get("date") or report_date
+
+    if fii_net is None or dii_net is None:
+        bias = "UNKNOWN"
+    elif fii_net > 0 and dii_net > 0:
+        bias = "BOTH_BUYING"
+    elif fii_net < 0 and dii_net < 0:
+        bias = "BOTH_SELLING"
+    else:
+        bias = "MIXED"
+
+    angel = data.get("angel_one") or {}
+    oi_data = angel.get("oi_buildup") or {}
+    categories = (
+        "LONG_BUILT_UP",
+        "SHORT_BUILT_UP",
+        "SHORT_COVERING",
+        "LONG_UNWINDING",
+    )
+
+    oi_summary = {}
+    for category in categories:
+        records = oi_data.get(category) or []
+        if not isinstance(records, list):
+            records = []
+
+        symbols = [
+            item.get("symbol")
+            for item in records
+            if isinstance(item, dict) and item.get("symbol")
+        ]
+        oi_summary[category] = {
+            "count": len(symbols),
+            "symbols": symbols,
+        }
+
+    participant_data = data.get("participant_positions") or {}
+    participant_summary = build_participant_summary(participant_data)
+    oi_available = any(item["count"] for item in oi_summary.values())
+
+    return {
+        "fii_dii": {
+            "status": (
+                "CONNECTED"
+                if fii_net is not None and dii_net is not None
+                else "UNAVAILABLE"
+            ),
+            "date": report_date,
+            "fii_net_cr": fii_net,
+            "dii_net_cr": dii_net,
+            "bias": bias,
+        },
+        "pcr": {
+            "status": "UNAVAILABLE",
+            "symbol": None,
+            "value": None,
+            "note": (
+                "Verified NIFTY/SENSEX option-chain PCR is not "
+                "available from this source."
+            ),
+        },
+        "oi_buildup": {
+            "status": "CONNECTED" if oi_available else "UNAVAILABLE",
+            "categories": oi_summary,
+            "note": (
+                "Stock futures buildup lists, not direct "
+                "NIFTY or SENSEX index OI."
+            ),
+        },
+        "participant_positions": participant_data,
+        "participant_summary": participant_summary,
+    }
+
+
 def get_institutional_summary(symbol):
+    symbol = normalize_symbol(symbol)
+    now = time_module.monotonic()
+
+    with INSTITUTIONAL_CACHE_LOCK:
+        cached = INSTITUTIONAL_SUMMARY_CACHE.get(symbol)
+        if (
+            cached
+            and now - cached["saved_at"] < INSTITUTIONAL_CACHE_TTL
+        ):
+            return copy.deepcopy(cached["data"])
+
     try:
         data = get_institutional_data() or {}
-        if not isinstance(data, dict):
-            raise RuntimeError("Invalid institutional data response")
+        summary = build_institutional_summary_from_data(data)
 
-        fii_data = data.get("fii_dii") or {}
-        rows = fii_data.get("data") or []
-        fii_net = dii_net = report_date = None
+        with INSTITUTIONAL_CACHE_LOCK:
+            INSTITUTIONAL_SUMMARY_CACHE[symbol] = {
+                "saved_at": time_module.monotonic(),
+                "data": copy.deepcopy(summary),
+            }
 
-        for row in rows:
-            if not isinstance(row, dict):
-                continue
-            category = str(row.get("category", "")).upper()
-            net = safe_number(row.get("net_value_cr"))
-            if net is None:
-                continue
-            if "FII" in category or "FPI" in category:
-                fii_net = net
-                report_date = row.get("date") or report_date
-            elif "DII" in category:
-                dii_net = net
-                report_date = row.get("date") or report_date
+        return summary
 
-        if fii_net is None or dii_net is None:
-            bias = "UNKNOWN"
-        elif fii_net > 0 and dii_net > 0:
-            bias = "BOTH_BUYING"
-        elif fii_net < 0 and dii_net < 0:
-            bias = "BOTH_SELLING"
-        else:
-            bias = "MIXED"
-
-        angel = data.get("angel_one") or {}
-        oi_data = angel.get("oi_buildup") or {}
-        categories = ("LONG_BUILT_UP", "SHORT_BUILT_UP", "SHORT_COVERING", "LONG_UNWINDING")
-        oi_summary = {}
-        for category in categories:
-            records = oi_data.get(category) or []
-            if not isinstance(records, list):
-                records = []
-            symbols = [
-                item.get("symbol") for item in records
-                if isinstance(item, dict) and item.get("symbol")
-            ]
-            oi_summary[category] = {"count": len(symbols), "symbols": symbols}
-
-        participant_data = data.get("participant_positions") or {}
-        participant_summary = build_participant_summary(participant_data)
-        oi_available = any(item["count"] for item in oi_summary.values())
-
-        return {
-            "fii_dii": {
-                "status": "CONNECTED" if fii_net is not None and dii_net is not None else "UNAVAILABLE",
-                "date": report_date,
-                "fii_net_cr": fii_net,
-                "dii_net_cr": dii_net,
-                "bias": bias,
-            },
-            "pcr": {
-                "status": "UNAVAILABLE", "symbol": None, "value": None,
-                "note": "Verified NIFTY/SENSEX option-chain PCR is not available from this source.",
-            },
-            "oi_buildup": {
-                "status": "CONNECTED" if oi_available else "UNAVAILABLE",
-                "categories": oi_summary,
-                "note": "Stock futures buildup lists, not direct NIFTY or SENSEX index OI.",
-            },
-            "participant_positions": participant_data,
-            "participant_summary": participant_summary,
-        }
     except Exception as exc:
         return {"status": "UNAVAILABLE", "error": safe_error(exc)}
 
@@ -802,10 +883,12 @@ def get_institutional_summary(symbol):
 # ---------------------------------------------------------------------
 # Single timeframe analysis
 # ---------------------------------------------------------------------
+
 @app.get("/api/market/analysis")
 def market_analysis(symbol: str = "NIFTY", timeframe: str = "15m"):
     symbol = normalize_symbol(symbol)
     timeframe = validate_timeframe(timeframe)
+
     try:
         result = analyze_timeframe(symbol, timeframe)
         return {
@@ -818,28 +901,42 @@ def market_analysis(symbol: str = "NIFTY", timeframe: str = "15m"):
     except HTTPException:
         raise
     except Exception as exc:
-        raise HTTPException(502, f"Market data unavailable: {safe_error(exc)}")
+        raise HTTPException(
+            502,
+            f"Market data unavailable: {safe_error(exc)}",
+        )
 
 
 def validate_trade_levels(signal_name, signal_data):
     if not isinstance(signal_data, dict):
         return None
-    entry = safe_number(signal_data.get("entry_price", signal_data.get("entry")))
+
+    entry = safe_number(
+        signal_data.get("entry_price", signal_data.get("entry"))
+    )
     stop_loss = safe_number(signal_data.get("stop_loss"))
     target = safe_number(signal_data.get("target"))
-    if any(value is None or value <= 0 for value in (entry, stop_loss, target)):
+
+    if any(
+        value is None or value <= 0
+        for value in (entry, stop_loss, target)
+    ):
         return None
 
-    if signal_name == "CALL BIAS" and stop_loss < entry < target:
-        pass
-    elif signal_name == "PUT BIAS" and target < entry < stop_loss:
-        pass
+    if signal_name == "CALL BIAS":
+        if not stop_loss < entry < target:
+            return None
+    elif signal_name == "PUT BIAS":
+        if not target < entry < stop_loss:
+            return None
     else:
         return None
 
     return {
-        "entry": entry, "entry_price": entry,
-        "stop_loss": stop_loss, "target": target,
+        "entry": entry,
+        "entry_price": entry,
+        "stop_loss": stop_loss,
+        "target": target,
         "risk_reward": signal_data.get("risk_reward"),
     }
 
@@ -847,9 +944,11 @@ def validate_trade_levels(signal_name, signal_data):
 # ---------------------------------------------------------------------
 # Combined multi-timeframe analysis
 # ---------------------------------------------------------------------
+
 @app.get("/api/market/combined")
 def combined_market_analysis(symbol: str = "NIFTY"):
     symbol = normalize_symbol(symbol)
+
     try:
         current_time = now_ist()
         daily = analyze_timeframe(symbol, "1d")
@@ -857,32 +956,69 @@ def combined_market_analysis(symbol: str = "NIFTY"):
         fifteen = analyze_timeframe(symbol, "15m")
         institutional = get_institutional_summary(symbol)
 
-        directions = (daily["direction"], hourly["direction"], fifteen["direction"])
+        directions = (
+            daily["direction"],
+            hourly["direction"],
+            fifteen["direction"],
+        )
         signals = tuple(
-            item.get("signal", "WAIT") for item in
-            (daily["signal"], hourly["signal"], fifteen["signal"])
+            item.get("signal", "WAIT")
+            for item in (daily["signal"], hourly["signal"], fifteen["signal"])
         )
 
         final_signal = "WAIT"
-        reason = "Daily, 1-hour aur 15-minute confirmation ek direction mein nahi hain."
-        if directions == ("BULLISH", "BULLISH", "BULLISH") and signals == ("CALL BIAS",) * 3:
-            final_signal = "CALL BIAS"
-            reason = "Daily, 1-hour aur 15-minute teeno CALL direction confirm kar rahe hain."
-        elif directions == ("BEARISH", "BEARISH", "BEARISH") and signals == ("PUT BIAS",) * 3:
-            final_signal = "PUT BIAS"
-            reason = "Daily, 1-hour aur 15-minute teeno PUT direction confirm kar rahe hain."
+        reason = (
+            "Daily, 1-hour aur 15-minute confirmation "
+            "ek direction mein nahi hain."
+        )
 
-        levels = validate_trade_levels(final_signal, fifteen["signal"]) if final_signal != "WAIT" else None
+        if (
+            directions == ("BULLISH", "BULLISH", "BULLISH")
+            and signals == ("CALL BIAS",) * 3
+        ):
+            final_signal = "CALL BIAS"
+            reason = (
+                "Daily, 1-hour aur 15-minute teeno "
+                "CALL direction confirm kar rahe hain."
+            )
+        elif (
+            directions == ("BEARISH", "BEARISH", "BEARISH")
+            and signals == ("PUT BIAS",) * 3
+        ):
+            final_signal = "PUT BIAS"
+            reason = (
+                "Daily, 1-hour aur 15-minute teeno "
+                "PUT direction confirm kar rahe hain."
+            )
+
+        levels = (
+            validate_trade_levels(final_signal, fifteen["signal"])
+            if final_signal != "WAIT" else None
+        )
+
         if final_signal != "WAIT" and levels is None:
             final_signal = "WAIT"
-            reason = "Trade levels invalid or incomplete. Fresh confirmation ka intezar karein."
+            reason = (
+                "Trade levels invalid or incomplete. "
+                "Fresh confirmation ka intezar karein."
+            )
 
         quote = get_quote_snapshot(symbol, current_time)
         session_open = market_is_open(current_time)
-        if session_open and (not quote["connected"] or not quote["freshness"]["fresh"]):
+
+        if (
+            session_open
+            and (
+                not quote["connected"]
+                or not quote["freshness"]["fresh"]
+            )
+        ):
             final_signal = "WAIT"
             levels = None
-            reason = "Live quote fresh verify nahi hua. Safety ke liye signal WAIT rakha gaya hai."
+            reason = (
+                "Live quote fresh verify nahi hua. "
+                "Safety ke liye signal WAIT rakha gaya hai."
+            )
 
         entry = levels["entry"] if levels else None
         stop_loss = levels["stop_loss"] if levels else None
@@ -892,27 +1028,42 @@ def combined_market_analysis(symbol: str = "NIFTY"):
         if final_signal == "CALL BIAS":
             direction = "BULLISH"
             exit_condition = (
-                "Stop-loss hit hone par exit evaluate karein; target par profit booking "
-                "consider karein. 15-minute candle EMA20 ke neeche close ho to position re-check karein."
+                "Stop-loss hit hone par exit evaluate karein; target par profit "
+                "booking consider karein. 15-minute candle EMA20 ke neeche "
+                "close ho to position re-check karein."
             )
         elif final_signal == "PUT BIAS":
             direction = "BEARISH"
             exit_condition = (
-                "Stop-loss hit hone par exit evaluate karein; target par profit booking "
-                "consider karein. 15-minute candle EMA20 ke upar close ho to position re-check karein."
+                "Stop-loss hit hone par exit evaluate karein; target par profit "
+                "booking consider karein. 15-minute candle EMA20 ke upar "
+                "close ho to position re-check karein."
             )
         else:
             direction = "NEUTRAL"
             exit_condition = "WAIT: clear confirmation ka intezar karein."
 
         confirmation = {
-            "daily": {"direction": directions[0], "signal": signals[0]},
-            "one_hour": {"direction": directions[1], "signal": signals[1]},
-            "fifteen_minute": {"direction": directions[2], "signal": signals[2]},
+            "daily": {
+                "direction": directions[0],
+                "signal": signals[0],
+            },
+            "one_hour": {
+                "direction": directions[1],
+                "signal": signals[1],
+            },
+            "fifteen_minute": {
+                "direction": directions[2],
+                "signal": signals[2],
+            },
         }
+
         entry_allowed = (
-            session_open and quote["connected"] and quote["freshness"]["fresh"]
-            and final_signal in ("CALL BIAS", "PUT BIAS") and levels is not None
+            session_open
+            and quote["connected"]
+            and quote["freshness"]["fresh"]
+            and final_signal in ("CALL BIAS", "PUT BIAS")
+            and levels is not None
         )
 
         return {
@@ -935,40 +1086,61 @@ def combined_market_analysis(symbol: str = "NIFTY"):
             },
             "market_session_open": session_open,
             "entry_allowed": entry_allowed,
-            "trade_status": "READY_FOR_MANUAL_REVIEW" if entry_allowed else "ANALYSIS_ONLY_OR_WAIT",
+            "trade_status": (
+                "READY_FOR_MANUAL_REVIEW"
+                if entry_allowed else "ANALYSIS_ONLY_OR_WAIT"
+            ),
             "signal_method": {
                 "daily": "Overall market direction",
                 "one_hour": "Trend confirmation",
-                "fifteen_minute": "Entry and risk levels using closed candles",
+                "fifteen_minute": (
+                    "Entry and risk levels using closed candles"
+                ),
                 "ema": "Trend confirmation",
                 "rsi": "Momentum confirmation",
                 "macd": "Momentum direction confirmation",
                 "adx": "Trend strength confirmation",
                 "atr": "Volatility-based risk levels",
                 "fii_dii": "Daily supporting context",
-                "pcr": "Unavailable until verified option-chain data exists",
-                "oi_buildup": "Stock futures breadth context, not direct index trigger",
-                "participant_positions": "Daily aggregate derivative positioning; supporting context only",
+                "pcr": (
+                    "Unavailable until verified option-chain data exists"
+                ),
+                "oi_buildup": (
+                    "Stock futures breadth context, not direct index trigger"
+                ),
+                "participant_positions": (
+                    "Daily aggregate derivative positioning; supporting context only"
+                ),
             },
-            "timeframes": {"daily": daily, "one_hour": hourly, "fifteen_minute": fifteen},
+            "timeframes": {
+                "daily": daily,
+                "one_hour": hourly,
+                "fifteen_minute": fifteen,
+            },
             "risk_note": (
                 "Entry, target and stop-loss are index levels, not option premiums. "
-                "These are analytical levels, not guaranteed outcomes. Confirm live price, "
-                "liquidity and risk before trading. Market closed hone par analysis reference "
-                "hai; next session gap risk ho sakta hai. Exit conditions need manual monitoring. "
-                "This API does not place or manage broker orders."
+                "These are analytical levels, not guaranteed outcomes. Confirm "
+                "live price, liquidity and risk before trading. Market closed "
+                "hone par analysis reference hai; next session gap risk ho sakta "
+                "hai. Exit conditions need manual monitoring. This API does not "
+                "place or manage broker orders."
             ),
             "updated_at": current_time.isoformat(),
         }
+
     except HTTPException:
         raise
     except Exception as exc:
-        raise HTTPException(502, "Combined analysis unavailable: " + safe_error(exc))
+        raise HTTPException(
+            502,
+            "Combined analysis unavailable: " + safe_error(exc),
+        )
 
 
 # ---------------------------------------------------------------------
 # Market mood and position alerts
 # ---------------------------------------------------------------------
+
 @app.get("/api/market/alerts")
 def market_alerts(
     symbol: str = "NIFTY",
@@ -979,37 +1151,52 @@ def market_alerts(
 ):
     symbol = normalize_symbol(symbol)
     position = str(position or "NONE").upper().strip()
+
     if position not in ("NONE", "CALL", "PUT"):
         raise HTTPException(400, "Position must be NONE, CALL or PUT.")
 
     alerts = []
+
     try:
         market = combined_market_analysis(symbol)
+
         mood = {
             "signal": market.get("signal"),
             "direction": market.get("direction"),
             "daily": market.get("confirmation", {}).get("daily", {}),
             "one_hour": market.get("confirmation", {}).get("one_hour", {}),
-            "fifteen_minute": market.get("confirmation", {}).get("fifteen_minute", {}),
+            "fifteen_minute": market.get("confirmation", {}).get(
+                "fifteen_minute", {}
+            ),
         }
+
         previous = MOOD_HISTORY.get(symbol)
+
         if previous is None:
             mood_status = "INITIALIZED"
         else:
             changed = []
-            for key in ("signal", "direction", "daily", "one_hour", "fifteen_minute"):
+            for key in (
+                "signal", "direction", "daily",
+                "one_hour", "fifteen_minute",
+            ):
                 if previous.get(key) != mood.get(key):
                     changed.append(key)
+
             mood_status = "CHANGED" if changed else "UNCHANGED"
+
             if changed:
                 alerts.append({
                     "type": "MARKET_MOOD_CHANGE",
                     "severity": "INFO",
-                    "message": f"{symbol} market mood changed: {', '.join(changed)}",
+                    "message": (
+                        f"{symbol} market mood changed: {', '.join(changed)}"
+                    ),
                     "old_mood": previous,
                     "new_mood": mood,
                     "changed_fields": changed,
                 })
+
         MOOD_HISTORY[symbol] = copy.deepcopy(mood)
 
         exit_status = "NOT_MONITORED"
@@ -1017,22 +1204,42 @@ def market_alerts(
         freshness = None
 
         if position in ("CALL", "PUT"):
-            entry_value, sl_value, target_value = map(safe_number, (entry, stop_loss, target))
-            if any(v is None or v <= 0 for v in (entry_value, sl_value, target_value)):
-                raise HTTPException(400, "CALL/PUT position ke liye valid entry, stop_loss aur target zaroori hain.")
+            entry_value, sl_value, target_value = map(
+                safe_number, (entry, stop_loss, target)
+            )
+
+            if any(
+                value is None or value <= 0
+                for value in (entry_value, sl_value, target_value)
+            ):
+                raise HTTPException(
+                    400,
+                    "CALL/PUT position ke liye valid entry, stop_loss aur target zaroori hain.",
+                )
+
             if position == "CALL" and not sl_value < entry_value < target_value:
-                raise HTTPException(400, "CALL ke liye Stop Loss < Entry < Target hona chahiye.")
+                raise HTTPException(
+                    400,
+                    "CALL ke liye Stop Loss < Entry < Target hona chahiye.",
+                )
+
             if position == "PUT" and not target_value < entry_value < sl_value:
-                raise HTTPException(400, "PUT ke liye Target < Entry < Stop Loss hona chahiye.")
+                raise HTTPException(
+                    400,
+                    "PUT ke liye Target < Entry < Stop Loss hona chahiye.",
+                )
 
             quote = get_quote_snapshot(symbol)
-            current_price, freshness = quote["price"], quote["freshness"]
+            current_price = quote["price"]
+            freshness = quote["freshness"]
+
             if not quote["connected"]:
                 exit_status = "PRICE_UNAVAILABLE"
             elif not freshness["fresh"]:
                 exit_status = "PRICE_NOT_VERIFIED"
             else:
                 exit_reason = None
+
                 if position == "CALL":
                     if current_price <= sl_value:
                         exit_reason = "STOP_LOSS_HIT"
@@ -1044,63 +1251,102 @@ def market_alerts(
                     elif current_price <= target_value:
                         exit_reason = "TARGET_HIT"
 
-                alert_key = (symbol, position, entry_value, sl_value, target_value)
+                alert_key = (
+                    symbol, position, entry_value, sl_value, target_value
+                )
+
                 if exit_reason:
                     exit_status = exit_reason
                     if ALERT_STATE.get(alert_key) != exit_reason:
                         ALERT_STATE[alert_key] = exit_reason
                         alerts.append({
-                            "type": "EXIT_ALERT", "severity": "WARNING",
-                            "status": exit_reason, "symbol": symbol,
-                            "position": position, "current_price": current_price,
-                            "entry": entry_value, "stop_loss": sl_value,
+                            "type": "EXIT_ALERT",
+                            "severity": "WARNING",
+                            "status": exit_reason,
+                            "symbol": symbol,
+                            "position": position,
+                            "current_price": current_price,
+                            "entry": entry_value,
+                            "stop_loss": sl_value,
                             "target": target_value,
-                            "message": f"{symbol} {position}: {exit_reason}. Apni position check karein.",
+                            "message": (
+                                f"{symbol} {position}: {exit_reason}. "
+                                "Apni position check karein."
+                            ),
                         })
                 else:
                     exit_status = "POSITION_ACTIVE"
                     ALERT_STATE.pop(alert_key, None)
 
         return {
-            "symbol": symbol, "status": "SUCCESS",
-            "mood_status": mood_status, "current_mood": mood,
-            "position": position, "current_price": current_price,
-            "quote_freshness": freshness, "exit_status": exit_status,
-            "alerts": alerts, "alert_count": len(alerts),
+            "symbol": symbol,
+            "status": "SUCCESS",
+            "mood_status": mood_status,
+            "current_mood": mood,
+            "position": position,
+            "current_price": current_price,
+            "quote_freshness": freshness,
+            "exit_status": exit_status,
+            "alerts": alerts,
+            "alert_count": len(alerts),
             "updated_at": now_ist().isoformat(),
             "note": (
                 "Alerts tabhi update hote hain jab API poll hoti hai. Server restart "
-                "par mood history reset ho sakti hai. Position monitoring index level "
-                "par hai, option premium par nahi. Alerts informational hain; orders "
-                "automatically place nahi hote."
+                "par mood history reset ho sakti hai. Position monitoring index "
+                "level par hai, option premium par nahi. Alerts informational hain; "
+                "orders automatically place nahi hote."
             ),
         }
+
     except HTTPException:
         raise
     except Exception as exc:
-        raise HTTPException(502, "Market alert check failed: " + safe_error(exc))
+        raise HTTPException(
+            502,
+            "Market alert check failed: " + safe_error(exc),
+        )
 
 
 # ---------------------------------------------------------------------
 # Institutional data API
 # ---------------------------------------------------------------------
+
 @app.get("/api/market/institutional")
 def institutional_api():
     try:
         raw_data = get_institutional_data() or {}
-        summary = get_institutional_summary("NIFTY")
+        if not isinstance(raw_data, dict):
+            raise RuntimeError("Invalid institutional data response")
+
+        summary = build_institutional_summary_from_data(raw_data)
+
+        # Reuse the already fetched response; avoid a second network request.
+        with INSTITUTIONAL_CACHE_LOCK:
+            for symbol in SUPPORTED_SYMBOLS:
+                INSTITUTIONAL_SUMMARY_CACHE[symbol] = {
+                    "saved_at": time_module.monotonic(),
+                    "data": copy.deepcopy(summary),
+                }
+
         return {
             **raw_data,
             "institutional_summary": summary,
-            "participant_summary": summary.get("participant_summary", {}),
+            "participant_summary": summary.get(
+                "participant_summary", {}
+            ),
         }
+
     except Exception as exc:
-        raise HTTPException(502, "Institutional data unavailable: " + safe_error(exc))
+        raise HTTPException(
+            502,
+            "Institutional data unavailable: " + safe_error(exc),
+        )
 
 
 # ---------------------------------------------------------------------
-# Gemini AI explanation (never overrides original signal)
+# Gemini AI explanation (AI never overrides the original signal)
 # ---------------------------------------------------------------------
+
 @app.get("/api/market/ai-analysis")
 def ai_market_analysis(symbol: str = "NIFTY"):
     symbol = normalize_symbol(symbol)
@@ -1108,12 +1354,16 @@ def ai_market_analysis(symbol: str = "NIFTY"):
 
     if not GEMINI_API_KEY:
         return {
-            "symbol": symbol, "status": "AI_UNAVAILABLE",
+            "symbol": symbol,
+            "status": "AI_UNAVAILABLE",
             "original_signal": market_data["signal"],
             "original_direction": market_data["direction"],
             "market_analysis": market_data,
-            "ai_analysis_hindi": "AI सेवा उपलब्ध नहीं है। नीचे मूल Market Analysis देखें।",
-            "ai_model": GEMINI_MODEL, "updated_at": now_ist().isoformat(),
+            "ai_analysis_hindi": (
+                "AI सेवा उपलब्ध नहीं है। नीचे मूल Market Analysis देखें।"
+            ),
+            "ai_model": GEMINI_MODEL,
+            "updated_at": now_ist().isoformat(),
         }
 
     prompt = f"""
@@ -1126,24 +1376,39 @@ Market data:
 {market_data}
 Answer briefly in Hindi.
 """
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
+
+    url = (
+        "https://generativelanguage.googleapis.com/v1beta/models/"
+        f"{GEMINI_MODEL}:generateContent"
+    )
+
     try:
         response = requests.post(
             url,
-            headers={"x-goog-api-key": GEMINI_API_KEY, "Content-Type": "application/json"},
+            headers={
+                "x-goog-api-key": GEMINI_API_KEY,
+                "Content-Type": "application/json",
+            },
             json={
                 "contents": [{"parts": [{"text": prompt}]}],
-                "generationConfig": {"temperature": 0.2, "maxOutputTokens": 1000},
+                "generationConfig": {
+                    "temperature": 0.2,
+                    "maxOutputTokens": 1000,
+                },
             },
             timeout=(10, 45),
         )
+
         if response.status_code != 200:
             return {
-                "symbol": symbol, "status": "AI_UNAVAILABLE",
+                "symbol": symbol,
+                "status": "AI_UNAVAILABLE",
                 "original_signal": market_data["signal"],
                 "original_direction": market_data["direction"],
                 "market_analysis": market_data,
-                "ai_analysis_hindi": "Gemini अभी उपलब्ध नहीं है। मूल Market Analysis नीचे दिया गया है।",
+                "ai_analysis_hindi": (
+                    "Gemini अभी उपलब्ध नहीं है। मूल Market Analysis नीचे दिया गया है।"
+                ),
                 "ai_model": GEMINI_MODEL,
                 "ai_error_status": response.status_code,
                 "updated_at": now_ist().isoformat(),
@@ -1151,28 +1416,41 @@ Answer briefly in Hindi.
 
         payload = response.json()
         candidates = payload.get("candidates") or []
-        parts = candidates[0].get("content", {}).get("parts", []) if candidates else []
+        parts = (
+            candidates[0].get("content", {}).get("parts", [])
+            if candidates else []
+        )
+
         answer = "\n".join(
-            part.get("text", "") for part in parts
+            part.get("text", "")
+            for part in parts
             if isinstance(part, dict) and part.get("text")
         ).strip()
+
         if not answer:
             raise RuntimeError("Gemini returned no text.")
+
         return {
-            "symbol": symbol, "status": "AI_ANALYSIS_SUCCESS",
+            "symbol": symbol,
+            "status": "AI_ANALYSIS_SUCCESS",
             "original_signal": market_data["signal"],
             "original_direction": market_data["direction"],
             "market_analysis": market_data,
-            "ai_analysis_hindi": answer, "ai_model": GEMINI_MODEL,
+            "ai_analysis_hindi": answer,
+            "ai_model": GEMINI_MODEL,
             "updated_at": now_ist().isoformat(),
         }
+
     except Exception:
         return {
-            "symbol": symbol, "status": "AI_UNAVAILABLE",
+            "symbol": symbol,
+            "status": "AI_UNAVAILABLE",
             "original_signal": market_data["signal"],
             "original_direction": market_data["direction"],
             "market_analysis": market_data,
-            "ai_analysis_hindi": "AI सेवा में अस्थायी समस्या है। मूल Market Analysis देखें।",
+            "ai_analysis_hindi": (
+                "AI सेवा में अस्थायी समस्या है। मूल Market Analysis देखें।"
+            ),
             "ai_model": GEMINI_MODEL,
             "updated_at": now_ist().isoformat(),
         }
@@ -1181,29 +1459,38 @@ Answer briefly in Hindi.
 # ---------------------------------------------------------------------
 # NIFTY option-chain API
 # ---------------------------------------------------------------------
+
 @app.get("/api/market/option-chain")
-def option_chain_api(
-    symbol: str = "NIFTY",
-    expiry: str = None,
-):
+def option_chain_api(symbol: str = "NIFTY", expiry: str = None):
     symbol = str(symbol or "").upper().strip()
+
     if symbol != "NIFTY":
-        raise HTTPException(400, "Currently only NIFTY Option Chain is supported.")
+        raise HTTPException(
+            400,
+            "Currently only NIFTY Option Chain is supported.",
+        )
+
     try:
         result = get_option_chain(symbol, expiry)
         if not isinstance(result, dict):
             raise RuntimeError("Invalid option-chain response")
+
         result["trading_signal_allowed"] = False
         return result
+
     except HTTPException:
         raise
     except Exception as exc:
-        raise HTTPException(502, "Option-chain unavailable: " + safe_error(exc))
+        raise HTTPException(
+            502,
+            "Option-chain unavailable: " + safe_error(exc),
+        )
 
 
 # ---------------------------------------------------------------------
 # Angel One option contracts and websocket
 # ---------------------------------------------------------------------
+
 @app.get("/api/market/option-contracts")
 def option_contracts_api(
     spot: float = Query(..., gt=0),
@@ -1211,10 +1498,23 @@ def option_contracts_api(
     strike_count: int = Query(10, ge=1, le=50),
 ):
     if not math.isfinite(spot):
-        raise HTTPException(400, "spot must be a finite positive number.")
-    result = get_nifty_option_contracts(spot=spot, expiry=expiry, strike_count=strike_count)
+        raise HTTPException(
+            400,
+            "spot must be a finite positive number.",
+        )
+
+    result = get_nifty_option_contracts(
+        spot=spot,
+        expiry=expiry,
+        strike_count=strike_count,
+    )
+
     if not isinstance(result, dict):
-        raise HTTPException(502, "Invalid option-contract response.")
+        raise HTTPException(
+            502,
+            "Invalid option-contract response.",
+        )
+
     result["trading_signal_allowed"] = False
     return result
 
@@ -1226,20 +1526,41 @@ def start_option_ws(
     strike_count: int = Query(10, ge=1, le=50),
 ):
     if not math.isfinite(spot):
-        raise HTTPException(400, "spot must be a finite positive number.")
+        raise HTTPException(
+            400,
+            "spot must be a finite positive number.",
+        )
+
     try:
         contracts = get_nifty_option_contracts(
-            spot=spot, expiry=expiry, strike_count=strike_count
+            spot=spot,
+            expiry=expiry,
+            strike_count=strike_count,
         )
-        if not isinstance(contracts, dict) or contracts.get("status") != "SUCCESS":
+
+        if (
+            not isinstance(contracts, dict)
+            or contracts.get("status") != "SUCCESS"
+        ):
             return {
-                "status": "ERROR", "live": False,
-                "trading_signal_allowed": False, "contracts": contracts,
+                "status": "ERROR",
+                "live": False,
+                "trading_signal_allowed": False,
+                "contracts": contracts,
             }
+
         smart_api = connect_angel()
-        ws_result = start_nifty_option_websocket(smart_api, contracts)
+        ws_result = start_nifty_option_websocket(
+            smart_api,
+            contracts,
+        )
+
         return {
-            "status": ws_result.get("status") if isinstance(ws_result, dict) else "UNKNOWN",
+            "status": (
+                ws_result.get("status")
+                if isinstance(ws_result, dict)
+                else "UNKNOWN"
+            ),
             "websocket": ws_result,
             "symbol": "NIFTY",
             "expiry": contracts.get("expiry"),
@@ -1247,12 +1568,18 @@ def start_option_ws(
             "contract_count": contracts.get("contract_count"),
             "live": False,
             "trading_signal_allowed": False,
-            "note": "Connection start hone ka response live quotes ki guarantee nahi hai; /live se verify karein.",
+            "note": (
+                "Connection start hone ka response live quotes ki guarantee "
+                "nahi hai; /live se verify karein."
+            ),
         }
+
     except Exception as exc:
         return {
-            "status": "ERROR", "live": False,
-            "trading_signal_allowed": False, "message": safe_error(exc),
+            "status": "ERROR",
+            "live": False,
+            "trading_signal_allowed": False,
+            "message": safe_error(exc),
         }
 
 
@@ -1262,6 +1589,7 @@ def live_option_ws():
         result = get_live_option_quotes(max_age_seconds=180)
         if not isinstance(result, dict):
             result = {}
+
         quotes = result.get("quotes") or []
         fresh_quotes = []
         current_time = now_ist()
@@ -1269,14 +1597,21 @@ def live_option_ws():
         for quote in quotes:
             if not isinstance(quote, dict):
                 continue
+
             received_at = parse_datetime(quote.get("received_at"))
             exchange_at = parse_datetime(
-                quote.get("exchange_timestamp_ist", quote.get("exchange_timestamp"))
+                quote.get(
+                    "exchange_timestamp_ist",
+                    quote.get("exchange_timestamp"),
+                )
             )
+
             if received_at is None or exchange_at is None:
                 continue
+
             received_age = (current_time - received_at).total_seconds()
             exchange_age = (current_time - exchange_at).total_seconds()
+
             if (
                 -QUOTE_FUTURE_TOLERANCE_SECONDS <= received_age <= 180
                 and -QUOTE_FUTURE_TOLERANCE_SECONDS <= exchange_age <= 180
@@ -1284,6 +1619,7 @@ def live_option_ws():
                 fresh_quotes.append(quote)
 
         live = bool(result.get("live")) and len(fresh_quotes) > 0
+
         return {
             "status": result.get("status", "NO_DATA"),
             "symbol": "NIFTY",
@@ -1292,18 +1628,25 @@ def live_option_ws():
             "live": live,
             "trading_signal_allowed": False,
             "updated_at": current_time.isoformat(),
-            "note": "Fresh exchange and receive timestamps are required. Option quotes are informational only.",
+            "note": (
+                "Fresh exchange and receive timestamps are required. "
+                "Option quotes are informational only."
+            ),
         }
+
     except Exception as exc:
         return {
-            "status": "ERROR", "live": False,
-            "trading_signal_allowed": False, "message": safe_error(exc),
+            "status": "ERROR",
+            "live": False,
+            "trading_signal_allowed": False,
+            "message": safe_error(exc),
         }
 
 
 # ---------------------------------------------------------------------
 # VWAP and volume profile using NIFTY futures candles
 # ---------------------------------------------------------------------
+
 @app.get("/api/market/vwap-volume-profile")
 def vwap_volume_profile_api(
     symbol: str = "NIFTY",
@@ -1312,29 +1655,63 @@ def vwap_volume_profile_api(
 ):
     symbol = normalize_symbol(symbol)
     timeframe = validate_timeframe(timeframe)
+
     if symbol != "NIFTY":
-        raise HTTPException(400, "VWAP/Volume Profile abhi sirf NIFTY Futures ke liye available hai.")
+        raise HTTPException(
+            400,
+            "VWAP/Volume Profile abhi sirf NIFTY Futures ke liye available hai.",
+        )
+
     if timeframe not in ("15m", "1h"):
-        raise HTTPException(400, "VWAP ke liye 15m ya 1h timeframe use karein.")
+        raise HTTPException(
+            400,
+            "VWAP ke liye 15m ya 1h timeframe use karein.",
+        )
+
     if not math.isfinite(bin_size):
-        raise HTTPException(400, "bin_size finite aur zero se bada hona chahiye.")
+        raise HTTPException(
+            400,
+            "bin_size finite aur zero se bada hona chahiye.",
+        )
 
     try:
         futures_result = get_nifty_futures_candles(timeframe)
-        if not isinstance(futures_result, dict) or futures_result.get("status") != "SUCCESS":
+
+        if (
+            not isinstance(futures_result, dict)
+            or futures_result.get("status") != "SUCCESS"
+        ):
             return {
-                "status": "UNAVAILABLE", "symbol": "NIFTY",
-                "timeframe": timeframe, "data_source": "NIFTY FUTURES",
-                "trading_signal_allowed": False, "live": False,
-                "message": futures_result.get("message", "NIFTY Futures data unavailable.")
-                if isinstance(futures_result, dict) else "Invalid futures response.",
+                "status": "UNAVAILABLE",
+                "symbol": "NIFTY",
+                "timeframe": timeframe,
+                "data_source": "NIFTY FUTURES",
+                "trading_signal_allowed": False,
+                "live": False,
+                "message": (
+                    futures_result.get(
+                        "message",
+                        "NIFTY Futures data unavailable.",
+                    )
+                    if isinstance(futures_result, dict)
+                    else "Invalid futures response."
+                ),
             }
-        candles = get_closed_candles(futures_result.get("candles") or [], timeframe)
-        result = calculate_vwap_volume_profile(
-            candles, value_area_percent=70, bin_size=bin_size
+
+        candles = get_closed_candles(
+            futures_result.get("candles") or [],
+            timeframe,
         )
+
+        result = calculate_vwap_volume_profile(
+            candles,
+            value_area_percent=70,
+            bin_size=bin_size,
+        )
+
         if not isinstance(result, dict):
             raise RuntimeError("Invalid VWAP/volume-profile result")
+
         return {
             **result,
             "symbol": "NIFTY",
@@ -1348,40 +1725,58 @@ def vwap_volume_profile_api(
             "live": False,
             "trading_signal_allowed": False,
             "updated_at": now_ist().isoformat(),
-            "note": "VWAP futures traded volume se hai; volume profile candle-based approximation hai, tick-level exchange data nahi.",
+            "note": (
+                "VWAP futures traded volume se hai; volume profile "
+                "candle-based approximation hai, tick-level exchange data nahi."
+            ),
         }
+
     except HTTPException:
         raise
     except Exception as exc:
-        raise HTTPException(502, "VWAP/Volume Profile failed: " + safe_error(exc))
+        raise HTTPException(
+            502,
+            "VWAP/Volume Profile failed: " + safe_error(exc),
+        )
 
 
 # ---------------------------------------------------------------------
 # NIFTY futures contract and candle test
 # ---------------------------------------------------------------------
+
 @app.get("/api/market/futures-contract")
 def nifty_futures_contract_api(expiry: str = None):
     try:
         result = get_nifty_futures_contract(expiry=expiry)
+
         if not isinstance(result, dict):
             raise RuntimeError("Invalid futures contract response")
+
         return {
             **result,
             "updated_at": now_ist().isoformat(),
             "trading_signal_allowed": False,
         }
+
     except Exception as exc:
-        raise HTTPException(502, "Futures contract unavailable: " + safe_error(exc))
+        raise HTTPException(
+            502,
+            "Futures contract unavailable: " + safe_error(exc),
+        )
 
 
 @app.get("/api/market/futures-volume-test")
 def futures_volume_test(timeframe: str = "15m"):
     timeframe = validate_timeframe(timeframe)
+
     try:
         result = get_nifty_futures_candles(timeframe)
+
         if not isinstance(result, dict):
             raise RuntimeError("Invalid futures candles response")
+
         candles = result.get("candles") or []
+
         return {
             "status": result.get("status"),
             "symbol": result.get("symbol"),
@@ -1395,26 +1790,36 @@ def futures_volume_test(timeframe: str = "15m"):
             "trading_signal_allowed": False,
             "updated_at": now_ist().isoformat(),
         }
+
     except Exception as exc:
-        raise HTTPException(502, "Futures volume test failed: " + safe_error(exc))
+        raise HTTPException(
+            502,
+            "Futures volume test failed: " + safe_error(exc),
+        )
 
 
 # ---------------------------------------------------------------------
 # NIFTY option IV and Greeks
 # ---------------------------------------------------------------------
+
 @app.get("/api/market/option-greeks")
 def option_greeks_api(expiry: str):
     try:
         smart_api = connect_angel()
         result = get_nifty_option_greeks(smart_api, expiry)
+
         if not isinstance(result, dict):
             raise RuntimeError("Invalid option Greeks response")
+
         result["trading_signal_allowed"] = False
         return result
+
     except Exception as exc:
         return {
-            "status": "ERROR", "symbol": "NIFTY",
-            "expiry": expiry, "live": False,
+            "status": "ERROR",
+            "symbol": "NIFTY",
+            "expiry": expiry,
+            "live": False,
             "trading_signal_allowed": False,
             "message": safe_error(exc),
         }
