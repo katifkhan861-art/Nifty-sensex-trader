@@ -662,11 +662,14 @@ def _analyze_timeframe_uncached(symbol, timeframe):
     market_open = market_is_open()
 
     data_label = (
-        "LIVE SESSION CANDLES"
-        if market_open and latest_candle_time
-        and latest_candle_time.date() == now_ist().date()
-        else "PREVIOUS SESSION DATA"
+    "PREVIOUS SESSION DATA"
+    if (
+        not market_open
+        or latest_candle_time is None
+        or latest_candle_time.date() < now_ist().date()
     )
+    else "HISTORICAL DATA - LIVE NOT VERIFIED"
+)
 
     return {
         "timeframe": timeframe,
