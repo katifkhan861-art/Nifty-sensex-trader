@@ -14,13 +14,12 @@ router = APIRouter()
 IST = ZoneInfo("Asia/Kolkata")
 VALID_SYMBOLS = {"NIFTY", "SENSEX"}
 VALID_TF = {"15m", "1h", "1d"}
-
 def _num(value, default=None):
-try:
-x = float(value)
-return x if isfinite(x) else default
-except (TypeError, ValueError, OverflowError):
-return default
+    try:
+        x = float(value)
+        return x if isfinite(x) else default
+    except (TypeError, ValueError, OverflowError):
+        return default
 
 def _dt(value):
 if isinstance(value, datetime):
