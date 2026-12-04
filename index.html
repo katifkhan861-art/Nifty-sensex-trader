@@ -227,7 +227,7 @@ async function refreshAll(){await Promise.allSettled([loadStatus(),loadCombined(
 refreshAll();
 function stopPolling(){if(pollTimer!==null){clearInterval(pollTimer);pollTimer=null;}}
 function startPolling(){if(pollTimer!==null)return;pollTimer=setInterval(()=>{if(document.visibilityState!=="visible")return;loadStatus();loadCombined();},POLL);}
-document.addEventListener("visibilitychange",()=>{if(document.visibilityState==="visible"){loadStatus();loadCombined();startPolling();}else{stopPolling();Object.values(controllers).forEach(c=>c.abort());}});
+document.addEventListener("visibilitychange",()=>{if(document.visibilityState==="visible"){loadStatus();loadCombined();startPolling();}else{stopPolling();}});
 startPolling();
 </script>
 </body>
