@@ -121,7 +121,7 @@ footer{text-align:center;color:#8ea0b8;font-size:12px;margin:25px 0}
 <script>
 "use strict";
 const API="https://nifty-sensex-trader.onrender.com",TIMEOUT=60000,POLL=120000;
-let symbol="NIFTY",tf="15m",pollTimer=null,aiLoaded=false;
+let symbol="NIFTY",tf="15m",pollTimer=null,aiLoaded=false,optionFeedRequested=false;
 const busy={},controllers={},$=id=>document.getElementById(id);
 function fmt(v){if(v===null||v===undefined||v==="")return "—";const n=Number(v);return Number.isFinite(n)?n.toLocaleString("en-IN",{maximumFractionDigits:2}):"—";}
 function put(id,v){$(id).textContent=v===null||v===undefined||v===""?"—":String(v);}
@@ -136,7 +136,8 @@ async function loadStatus(){
  if(busy.status)return;busy.status=true;
  try{const d=await getJSON(API+"/api/status","status");put("status",d.live_data?"● LIVE":"● "+(d.mode||"CONNECTED"));$("status").className="pill "+(d.live_data?"good":"warn");put("notice",d.message||"Backend connected");
   const m=d.markets||{};["NIFTY","SENSEX"].forEach(s=>{const q=m[s]||{};put(s.toLowerCase(),fmt(q.price));put(s.toLowerCase()+"Mode",(q.status||"—")+" • "+(q.quote_freshness?.status||"UNKNOWN"));});
- }catch(e){put("status","API unavailable");$("status").className="pill bad";put("notice","Backend: "+e.message);}
+  return d;
+ }catch(e){put("status","API unavailable");$("status").className="pill bad";put("notice","Backend: "+e.message);return null;}
  finally{busy.status=false;}
 }
 function renderSymbol(prefix,d){
@@ -196,10 +197,46 @@ async function loadOptionChain(){
  }catch(e){put("optionStatus","UNAVAILABLE");$("optionStatus").className="pill bad";put("optionMessage",e.message);}
  finally{busy.chain=false;$("refreshOption").disabled=false;}
 }
-async function startOption(){
- if(busy.start)return;busy.start=true;$("startOption").disabled=true;
- try{const spot=Number($("nifty").textContent.replace(/,/g,""));if(!Number.isFinite(spot)||spot<=0)throw Error("पहले NIFTY quote प्राप्त करें");const d=await getJSON(API+"/api/market/option-ws/start?spot="+encodeURIComponent(spot),"start");put("optionMessage",d.message||d.note||"WebSocket start request भेजी गई।");await new Promise(r=>setTimeout(r,1200));const live=await getJSON(API+"/api/market/option-ws/live","optionLive");put("optionMessage",live.live===true?"Fresh option quotes प्राप्त हुए।":"Fresh option quotes अभी उपलब्ध नहीं।");await loadOptionChain();}
- catch(e){put("optionMessage",e.message);}finally{busy.start=false;$("startOption").disabled=false;}
+async function startOption(statusData=null){
+ if(busy.start)return false;busy.start=true;$("startOption").disabled=true;
+ try{
+  if(!statusData)statusData=await getJSON(API+"/api/status","optionStatus");
+  if(statusData.market_session_open!==true)throw Error("Market बंद है। Option feed अगले market session में शुरू होगी।");
+  const indexQuote=statusData.markets?.NIFTY||{};
+  if(indexQuote.status!=="QUOTE_RECEIVED")throw Error("NIFTY quote उपलब्ध नहीं; Option feed शुरू नहीं की गई।");
+  const spot=Number(indexQuote.price??$("nifty").textContent.replace(/,/g,""));
+  if(!Number.isFinite(spot)||spot<=0)throw Error("पहले valid NIFTY quote प्राप्त करें");
+  const d=await getJSON(API+"/api/market/option-ws/start?spot="+encodeURIComponent(spot),"start");
+  if(d.status==="ERROR"||d.websocket?.status==="ERROR")throw Error(d.message||d.websocket?.message||"Option feed start नहीं हुआ");
+  put("optionMessage",d.message||d.note||"Option WebSocket शुरू करने का अनुरोध भेजा गया।");
+  await new Promise(r=>setTimeout(r,1500));
+  const live=await getJSON(API+"/api/market/option-ws/live","optionLive");
+  put("optionMessage",live.live===true?"Fresh option quotes प्राप्त हुए।":"Feed शुरू है; fresh option quotes की प्रतीक्षा है।");
+  await loadOptionChain();
+  optionFeedRequested=true;
+  return true;
+ }catch(e){put("optionMessage",e.message);return false;}
+ finally{busy.start=false;$("startOption").disabled=false;}
+}
+async function ensureOptionFeed(statusData){
+ if(!statusData){await loadOptionChain();return;}
+ if(statusData.market_session_open!==true){
+  put("optionMessage","Market बंद है। Option Chain अगले market session में fresh quotes मिलने पर लोड होगी।");
+  await loadOptionChain();
+  return;
+ }
+ if(!optionFeedRequested){
+  const indexQuote=statusData.markets?.NIFTY||{};
+  if(indexQuote.status!=="QUOTE_RECEIVED"){
+   put("optionMessage","Valid NIFTY quote नहीं मिला। Option feed शुरू नहीं की गई।");
+   await loadOptionChain();
+   return;
+  }
+  const started=await startOption(statusData);
+  if(!started)optionFeedRequested=false;
+ }else{
+  await loadOptionChain();
+ }
 }
 function positionQuery(){
  const p=new URLSearchParams(),type=$("positionType").value;p.set("symbol",$("alertSymbol").value);p.set("position",type);if(type==="NONE")return p;
@@ -223,11 +260,15 @@ document.querySelectorAll("[data-tf]").forEach(b=>b.addEventListener("click",()=
 document.querySelectorAll("[data-symbol]").forEach(b=>b.addEventListener("click",()=>{if(symbol===b.dataset.symbol)return;symbol=b.dataset.symbol;document.querySelectorAll("[data-symbol]").forEach(x=>x.classList.toggle("active",x===b));loadAnalysis();if(aiLoaded)loadAI();}));
 $("refreshCombined").addEventListener("click",loadCombined);$("refreshAnalysis").addEventListener("click",loadAnalysis);$("refreshOption").addEventListener("click",loadOptionChain);$("startOption").addEventListener("click",startOption);$("checkAlerts").addEventListener("click",loadAlerts);$("refreshAI").addEventListener("click",()=>{aiLoaded=true;loadAI();});
 $("positionType").addEventListener("change",()=>{const none=$("positionType").value==="NONE";["positionEntry","positionSL","positionTarget"].forEach(id=>$(id).disabled=none);});["positionEntry","positionSL","positionTarget"].forEach(id=>$(id).disabled=true);
-async function refreshAll(){await Promise.allSettled([loadStatus(),loadCombined(),loadAnalysis()]);}
+async function refreshAll(){
+ const statusPromise=loadStatus();
+ await Promise.allSettled([statusPromise,loadCombined(),loadAnalysis()]);
+ await ensureOptionFeed(await statusPromise);
+}
 refreshAll();
 function stopPolling(){if(pollTimer!==null){clearInterval(pollTimer);pollTimer=null;}}
-function startPolling(){if(pollTimer!==null)return;pollTimer=setInterval(()=>{if(document.visibilityState!=="visible")return;loadStatus();loadCombined();},POLL);}
-document.addEventListener("visibilitychange",()=>{if(document.visibilityState==="visible"){loadStatus();loadCombined();startPolling();}else{stopPolling();}});
+function startPolling(){if(pollTimer!==null)return;pollTimer=setInterval(async()=>{if(document.visibilityState!=="visible")return;const statusData=await loadStatus();loadCombined();await ensureOptionFeed(statusData);},POLL);}
+document.addEventListener("visibilitychange",()=>{if(document.visibilityState==="visible"){optionFeedRequested=false;const statusPromise=loadStatus();loadCombined();statusPromise.then(ensureOptionFeed);startPolling();}else{stopPolling();}});
 startPolling();
 </script>
 </body>
