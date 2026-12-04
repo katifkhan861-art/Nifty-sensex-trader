@@ -551,13 +551,31 @@ def get_futures_volume_confirmation(symbol, timeframe, index_candles):
 # ---------------------------------------------------------------------
 
 def _analyze_timeframe_uncached(symbol, timeframe):
-    candles = get_historical_candles(symbol, timeframe)
-    if not candles:
+    candle_result = get_historical_candles(symbol, timeframe)
+
+    if isinstance(candle_result, dict):
+        if candle_result.get("status") != "SUCCESS":
+            raise RuntimeError(
+                candle_result.get(
+                    "message",
+                    "Historical candle data unavailable"
+                )
+            )
+        candles = candle_result.get("candles") or []
+    else:
+        candles = candle_result or []
+
+    if not isinstance(candles, list) or not candles:
         raise RuntimeError(
             f"No historical candles available for {symbol} {timeframe}"
         )
 
     candles = get_closed_candles(candles, timeframe)
+    if len(candles) < 50:
+        raise RuntimeError(
+            f"Insufficient completed candles: {len(candles)}; minimum 50 required"
+        )
+
     indicators = calculate_indicators(candles)
 
     if not isinstance(indicators, dict) or indicators.get("error"):
@@ -577,7 +595,9 @@ def _analyze_timeframe_uncached(symbol, timeframe):
     }
     missing = [key for key, value in values.items() if value is None]
     if missing:
-        raise RuntimeError("Invalid or missing indicators: " + ", ".join(missing))
+        raise RuntimeError(
+            "Invalid or missing indicators: " + ", ".join(missing)
+        )
 
     price = values["close"]
     ema20 = values["ema_20"]
@@ -595,7 +615,9 @@ def _analyze_timeframe_uncached(symbol, timeframe):
         symbol, timeframe, candles
     )
     volume_ratio = safe_number(volume_confirmation.get("volume_ratio"))
-    volume_signal = volume_confirmation.get("volume_signal", "UNAVAILABLE")
+    volume_signal = volume_confirmation.get(
+        "volume_signal", "UNAVAILABLE"
+    )
 
     signal = generate_signal(
         price=price,
@@ -614,7 +636,9 @@ def _analyze_timeframe_uncached(symbol, timeframe):
         raise RuntimeError("Invalid signal response")
 
     signal = copy.deepcopy(signal)
-    signal["entry"] = signal.get("entry_price", signal.get("entry"))
+    signal["entry"] = signal.get(
+        "entry_price", signal.get("entry")
+    )
 
     if not volume_confirmation.get("confirmed"):
         signal.update({
@@ -633,6 +657,16 @@ def _analyze_timeframe_uncached(symbol, timeframe):
         direction = "BEARISH"
     else:
         direction = "NEUTRAL"
+
+    latest_candle_time = parse_datetime(candles[-1].get("time"))
+    market_open = market_is_open()
+
+    data_label = (
+        "LIVE SESSION CANDLES"
+        if market_open and latest_candle_time
+        and latest_candle_time.date() == now_ist().date()
+        else "PREVIOUS SESSION DATA"
+    )
 
     return {
         "timeframe": timeframe,
@@ -655,6 +689,13 @@ def _analyze_timeframe_uncached(symbol, timeframe):
         "futures_volume_confirmation": volume_confirmation,
         "signal": signal,
         "candle_confirmation": "CLOSED_CANDLES_ONLY",
+        "data_label": data_label,
+        "last_candle_time": (
+            latest_candle_time.isoformat()
+            if latest_candle_time else None
+        ),
+        "live": False,
+        "trading_signal_allowed": False,
     }
 
 
