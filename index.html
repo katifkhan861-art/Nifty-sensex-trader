@@ -141,10 +141,14 @@ async function loadStatus(){
 }
 function renderSymbol(prefix,d){
  const t=d.timeframes||{},c=d.confirmation||{},q=d.quote||{},f=q.freshness||{},daily=t.daily||{},hour=t.one_hour||{},m15=t.fifteen_minute||{};
- const sig=d.signal||"WAIT";put(prefix+"Signal",sig);$(prefix+"Signal").className="pill "+(sig==="CALL BIAS"?"good":sig==="PUT BIAS"?"bad":"warn");
+ const raw=d.signal, sig=typeof raw==="string"?raw:(raw?.signal||d.direction||"WAIT");
+ put(prefix+"Signal",sig);$(prefix+"Signal").className="pill "+(sig.includes("CALL")||sig.includes("BULLISH")?"good":sig.includes("PUT")||sig.includes("BEARISH")?"bad":"warn");
  put(prefix+"Price",fmt(q.price??daily.price??hour.price??m15.price));
  const labels=[daily.data_label,hour.data_label,m15.data_label].filter(Boolean);put(prefix+"DataLabel",(labels.includes("PREVIOUS SESSION DATA")?"PREVIOUS SESSION DATA":labels[0]||"DATA LABEL UNKNOWN")+" • "+(d.market_session_open?"MARKET OPEN":"MARKET CLOSED")+" • Entry: "+(d.entry_allowed?"ALLOWED":"NOT ALLOWED"));
- put(prefix+"Daily",(c.daily?.direction||"—")+" / "+(c.daily?.signal||"—"));put(prefix+"Hourly",(c.one_hour?.direction||"—")+" / "+(c.one_hour?.signal||"—"));put(prefix+"15m",(c.fifteen_minute?.direction||"—")+" / "+(c.fifteen_minute?.signal||"—"));
+ const dc=c.daily||{direction:daily.direction,signal:daily.signal?.signal||daily.signal};
+ const hc=c.one_hour||{direction:hour.direction,signal:hour.signal?.signal||hour.signal};
+ const mc=c.fifteen_minute||{direction:m15.direction,signal:m15.signal?.signal||m15.signal};
+ put(prefix+"Daily",(dc.direction||"—")+" / "+(dc.signal||"WAIT"));put(prefix+"Hourly",(hc.direction||"—")+" / "+(hc.signal||"WAIT"));put(prefix+"15m",(mc.direction||"—")+" / "+(mc.signal||"WAIT"));
  put(prefix+"Entry",fmt(d.entry_price??d.entry));put(prefix+"SL",fmt(d.stop_loss));put(prefix+"Target",fmt(d.target));put(prefix+"Fresh",f.status||"UNKNOWN");put(prefix+"Reason",d.reason||d.exit_condition||"—");
 }
 function volumeRow(body,name,tfName,a){const v=a?.futures_volume_confirmation||{},tr=document.createElement("tr");[name+" "+tfName,fmt(v.volume),fmt(v.average_volume_20),v.volume_ratio==null?"—":fmt(v.volume_ratio)+"x",v.status||"UNAVAILABLE"].forEach((x,i)=>{const td=document.createElement("td");td.textContent=x;if(i===0)td.style.textAlign="left";tr.appendChild(td)});body.appendChild(tr);}
@@ -157,10 +161,19 @@ function renderInst(inst){
 }
 async function loadCombined(){
  if(busy.combined)return;busy.combined=true;$("refreshCombined").disabled=true;const body=$("volumeRows");body.replaceChildren();
- try{const pairs=await Promise.all(["NIFTY","SENSEX"].map(async s=>[s,await getJSON(API+"/api/market/combined?symbol="+s,"combined"+s)]));const all=Object.fromEntries(pairs);
-  renderSymbol("n",all.NIFTY);renderSymbol("s",all.SENSEX);
-  ["NIFTY","SENSEX"].forEach(s=>{const t=all[s].timeframes||{};volumeRow(body,s,"15m",t.fifteen_minute);volumeRow(body,s,"1h",t.one_hour);volumeRow(body,s,"Daily",t.daily)});
-  renderInst(all.NIFTY.institutional||all.SENSEX.institutional||{});put("combinedUpdated","Updated "+new Date().toLocaleTimeString("en-IN"));put("riskNote",all.NIFTY.risk_note||"Analysis only; no orders are placed.");
+ try{
+  const names=["NIFTY","SENSEX"];
+  const results=await Promise.allSettled(names.map(s=>getJSON(API+"/api/market/combined?symbol="+s,"combined"+s)));
+  const all={};
+  results.forEach((r,i)=>{const s=names[i],prefix=s==="NIFTY"?"n":"s";if(r.status==="fulfilled"){
+    all[s]=r.value;renderSymbol(prefix,r.value);const t=r.value.timeframes||{};
+    volumeRow(body,s,"15m",t.fifteen_minute);volumeRow(body,s,"1h",t.one_hour);volumeRow(body,s,"Daily",t.daily);
+   }else{put(prefix+"Signal","API ERROR");put(prefix+"Price","—");put(prefix+"Reason",r.reason?.message||"API data unavailable");put(prefix+"DataLabel","इस index का डेटा अभी नहीं मिला");}
+  });
+  const inst=all.NIFTY?.institutional||all.SENSEX?.institutional||{};if(Object.keys(inst).length)renderInst(inst);
+  const failures=results.filter(x=>x.status==="rejected").length;
+  put("combinedUpdated",failures===0?"Updated "+new Date().toLocaleTimeString("en-IN"):failures+" API unavailable • "+new Date().toLocaleTimeString("en-IN"));
+  put("riskNote",all.NIFTY?.risk_note||all.SENSEX?.risk_note||"Analysis only; no orders are placed.");
  }catch(e){put("combinedUpdated","UNAVAILABLE");put("riskNote","Combined API error: "+e.message);}
  finally{busy.combined=false;$("refreshCombined").disabled=false;}
 }
