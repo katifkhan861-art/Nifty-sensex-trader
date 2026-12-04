@@ -298,7 +298,7 @@ breakeven = strike - premium
 premium = max(0.0, premium)
 gamma = exp(-0.5 * d1 * d1) / sqrt(2 * 3.141592653589793) / (spot * sigma * root_t)
 vega_per_1pct = spot * exp(-0.5 * d1 * d1) / sqrt(2.0 * 3.141592653589793) * root_t / 100.0
-theta_annual = -(spot * exp(-0.5d1d1) / sqrt(23.141592653589793) * sigma / (2*root_t))
+theta_annual = -(spot * exp(-0.5 * d1 * d1) / sqrt(2.0 * 3.141592653589793) * sigma / (2 * root_t))
 if kind == "CE":
 theta_annual -= r * discounted_strike * _norm_cdf(d2)
 else:
