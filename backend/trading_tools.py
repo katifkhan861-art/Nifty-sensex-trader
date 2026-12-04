@@ -22,16 +22,23 @@ def _num(value, default=None):
         return default
 
 def _dt(value):
-if isinstance(value, datetime):
-d = value
-else:
-try:
-d = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
-except Exception:
-return None
-if d.tzinfo is None:
-d = d.replace(tzinfo=IST)
-return d.astimezone(IST)
+    if isinstance(value, datetime):
+        result = value
+    else:
+        try:
+            if isinstance(value, (int, float)):
+                result = datetime.fromtimestamp(value, tz=IST)
+            else:
+                result = datetime.fromisoformat(
+                    str(value).replace("Z", "+00:00")
+                )
+        except (TypeError, ValueError, OverflowError, OSError):
+            return None
+
+    if result.tzinfo is None:
+        result = result.replace(tzinfo=IST)
+
+    return result.astimezone(IST)
 
 def _ema(values, period):
 out = [None] * len(values)
