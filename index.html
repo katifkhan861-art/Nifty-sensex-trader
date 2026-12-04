@@ -120,7 +120,7 @@ footer{text-align:center;color:#8ea0b8;font-size:12px;margin:25px 0}
 
 <script>
 "use strict";
-const API="https://nifty-sensex-trader.onrender.com",TIMEOUT=15000,POLL=120000;
+const API="https://nifty-sensex-trader.onrender.com",TIMEOUT=60000,POLL=120000;
 let symbol="NIFTY",tf="15m",pollTimer=null,aiLoaded=false;
 const busy={},controllers={},$=id=>document.getElementById(id);
 function fmt(v){if(v===null||v===undefined||v==="")return "—";const n=Number(v);return Number.isFinite(n)?n.toLocaleString("en-IN",{maximumFractionDigits:2}):"—";}
