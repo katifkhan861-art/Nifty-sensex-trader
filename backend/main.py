@@ -1,3 +1,4 @@
+from trading_tools import router as trading_tools_router
 import copy
 import math
 import os
@@ -54,6 +55,7 @@ MOOD_HISTORY = {}
 ALERT_STATE = {}
 
 app = FastAPI(title=APP_TITLE)
+app.include_router(trading_tools_router)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
