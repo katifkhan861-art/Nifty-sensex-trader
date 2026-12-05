@@ -1,1311 +1,551 @@
+"""NIFTY SENSEX PRO - Algo Strategy V2 (paper-only).
 
-"""
-NIFTY SENSEX PRO
-Multi-Timeframe Supertrend + VWAP + ADX + EMA20 Pullback
-
+Separate module: preserves backend/algo_strategy.py.
 Routes:
-    GET /api/algo/health
-    GET /api/algo/signal?symbol=NIFTY
-    GET /api/algo/backtest?symbol=NIFTY&lookback_days=90
+  GET /api/algo/v2/health
+  GET /api/algo/v2/signal?symbol=NIFTY
+  GET /api/algo/v2/backtest?symbol=NIFTY&lookback_days=90
+  GET /api/algo/v2/optimize?symbol=NIFTY&lookback_days=90
 
-Paper-only. No broker orders.
-Backtest points are underlying index points, not option P&L.
+Backtest results are underlying-index points, not option-premium P&L.
+No broker orders are placed.
 """
+from __future__ import annotations
 
+from collections import defaultdict
 from datetime import datetime, timedelta, time as dt_time
-from collections import defaultdict, deque
-from bisect import bisect_right
-from zoneinfo import ZoneInfo
 from math import isfinite
+from statistics import mean
+from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, HTTPException, Query
 
-from market_data import (
-    get_historical_candles,
-    get_index_futures_candles,
-)
+from market_data import get_historical_candles, get_index_futures_candles
 
 router = APIRouter()
-
 IST = ZoneInfo("Asia/Kolkata")
-
-STRATEGY_NAME = (
-    "MTF Supertrend + VWAP + ADX + EMA20 Pullback + Volume"
-)
-
 SESSION_START = dt_time(9, 15)
 SESSION_END = dt_time(15, 30)
-
-ADX_MIN = 20.0
-VOLUME_RATIO_MIN = 1.0
-
-ATR_PERIOD = 14
-SUPERTREND_PERIOD = 10
-SUPERTREND_MULTIPLIER = 3.0
-EMA_PERIOD = 20
-
-SL_ATR_MULTIPLIER = 1.5
-TARGET_ATR_MULTIPLIER = 3.0
-
 PAPER_ONLY = True
 AUTO_ORDER = False
 
+# These are deliberately different starting presets, not claimed optimised results.
+SYMBOL_CONFIG = {
+    "NIFTY": {
+        "adx_min": 21.0, "volume_ratio_min": 1.10,
+        "supertrend_period": 10, "supertrend_multiplier": 3.0,
+        "ema_period": 20, "atr_period": 14,
+        "sl_atr": 1.50, "target_atr": 2.60,
+        "max_hold_bars": 26, "pullback_atr": 0.35,
+    },
+    "SENSEX": {
+        "adx_min": 20.0, "volume_ratio_min": 1.05,
+        "supertrend_period": 10, "supertrend_multiplier": 3.2,
+        "ema_period": 20, "atr_period": 14,
+        "sl_atr": 1.60, "target_atr": 2.80,
+        "max_hold_bars": 26, "pullback_atr": 0.40,
+    },
+}
 
-# ============================================================
-# BASIC HELPERS
-# ============================================================
+# Small, bounded search space. Selection uses training data only; test data is untouched.
+OPTIMIZE_GRID = [
+    {"adx_min": 18.0, "volume_ratio_min": 1.00, "sl_atr": 1.5, "target_atr": 2.5},
+    {"adx_min": 20.0, "volume_ratio_min": 1.05, "sl_atr": 1.5, "target_atr": 2.8},
+    {"adx_min": 22.0, "volume_ratio_min": 1.10, "sl_atr": 1.6, "target_atr": 2.8},
+    {"adx_min": 24.0, "volume_ratio_min": 1.15, "sl_atr": 1.7, "target_atr": 3.0},
+    {"adx_min": 20.0, "volume_ratio_min": 1.20, "sl_atr": 1.4, "target_atr": 2.4},
+]
 
-def parse_time(value):
-    if isinstance(value, datetime):
-        result = value
-    elif isinstance(value, str):
-        try:
-            result = datetime.fromisoformat(
-                value.replace("Z", "+00:00")
-            )
-        except (TypeError, ValueError, OverflowError):
-            return None
-    else:
-        return None
 
+def _num(value, default=None):
     try:
-        if result.tzinfo is None:
-            result = result.replace(tzinfo=IST)
-        return result.astimezone(IST)
-    except (TypeError, ValueError, OverflowError, OSError):
-        return None
-
-
-def number(value, default=None):
-    try:
-        result = float(value)
-        return result if isfinite(result) else default
+        x = float(value)
+        return x if isfinite(x) else default
     except (TypeError, ValueError, OverflowError):
         return default
 
 
-def clean_candles(raw):
+def _parse_time(value):
+    if isinstance(value, datetime):
+        dt = value
+    else:
+        try:
+            dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        except (TypeError, ValueError):
+            return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=IST)
+    return dt.astimezone(IST)
+
+
+def _clean_candles(raw):
     if isinstance(raw, dict):
         raw = raw.get("candles", [])
+    out = []
+    for c in raw or []:
+        if not isinstance(c, dict):
+            continue
+        t = _parse_time(c.get("time") or c.get("timestamp") or c.get("datetime"))
+        o, h, l, cl = (_num(c.get(k)) for k in ("open", "high", "low", "close"))
+        v = _num(c.get("volume"), 0.0)
+        if not t or None in (o, h, l, cl) or h < max(o, cl, l) or l > min(o, cl, h):
+            continue
+        out.append({"time": t, "open": o, "high": h, "low": l, "close": cl, "volume": max(0.0, v)})
+    out.sort(key=lambda x: x["time"])
+    dedup = {}
+    for c in out:
+        dedup[c["time"]] = c
+    return list(dedup.values())
 
-    if not isinstance(raw, list):
-        return []
 
+def _is_valid_15m(c):
+    t = c["time"]
+    return (
+        t.weekday() < 5 and SESSION_START <= t.time() < SESSION_END
+        and t.minute in (0, 15, 30, 45)
+        and c["time"] + timedelta(minutes=15) <= datetime.now(IST)
+    )
+
+
+def _aggregate(candles, kind):
+    buckets = defaultdict(list)
+    for c in candles:
+        t = c["time"]
+        if kind == "hour":
+            elapsed = t.hour * 60 + t.minute - (9 * 60 + 15)
+            if elapsed < 0:
+                continue
+            start_minute = 9 * 60 + 15 + (elapsed // 60) * 60
+            key = (t.date(), start_minute)
+            expected = 4
+        else:
+            key = t.date()
+            expected = 25
+        buckets[key].append(c)
     result = []
-    seen = set()
-
-    for item in raw:
-        if not isinstance(item, dict):
+    for key in sorted(buckets):
+        group = sorted(buckets[key], key=lambda x: x["time"])
+        if len(group) != expected:
             continue
-
-        t = parse_time(
-            item.get("time")
-            or item.get("timestamp")
-            or item.get("datetime")
-        )
-
-        if t is None:
+        # Require exact 15-minute sequence, avoiding partial/missing bars.
+        if any(group[i]["time"] - group[i-1]["time"] != timedelta(minutes=15) for i in range(1, len(group))):
             continue
-
-        o = number(item.get("open"))
-        h = number(item.get("high"))
-        low = number(item.get("low"))
-        c = number(item.get("close"))
-        v = number(item.get("volume"), 0.0)
-
-        if None in (o, h, low, c):
-            continue
-
-        if min(o, h, low, c) <= 0 or v < 0:
-            continue
-
-        if h < max(o, c, low) or low > min(o, c, h):
-            continue
-
-        key = t.isoformat()
-        if key in seen:
-            continue
-
-        seen.add(key)
-
         result.append({
-            "time": t,
-            "open": o,
-            "high": h,
-            "low": low,
-            "close": c,
-            "volume": v,
+            "time": group[0]["time"], "end": group[-1]["time"] + timedelta(minutes=15),
+            "open": group[0]["open"], "high": max(x["high"] for x in group),
+            "low": min(x["low"] for x in group), "close": group[-1]["close"],
+            "volume": sum(x["volume"] for x in group),
         })
-
-    result.sort(key=lambda x: x["time"])
     return result
 
 
-def candle_end(candle, minutes):
-    return candle["time"] + timedelta(minutes=minutes)
-
-
-def closed_15m_candles(candles, now=None):
-    now = now or datetime.now(IST)
-    result = []
-
-    for candle in candles:
-        start = candle["time"]
-
-        if start.weekday() >= 5:
-            continue
-
-        if start.time() < SESSION_START:
-            continue
-
-        if start.time() > dt_time(15, 15):
-            continue
-
-        minutes_from_open = (
-            start.hour * 60 + start.minute
-            - (9 * 60 + 15)
-        )
-
-        # Only exact 15-minute candle boundaries.
-        if minutes_from_open % 15 != 0:
-            continue
-
-        end = candle_end(candle, 15)
-
-        if end.time() > SESSION_END:
-            continue
-
-        if end <= now:
-            result.append(candle)
-
-    return result
-
-
-# ============================================================
-# EMA
-# ============================================================
-
-def ema(values, period):
-    output = [None] * len(values)
-
-    if period <= 0 or len(values) < period:
-        return output
-
-    previous = sum(values[:period]) / period
-    output[period - 1] = previous
-
+def _ema(values, period):
+    out = [None] * len(values)
+    if not values:
+        return out
     alpha = 2.0 / (period + 1.0)
-
-    for i in range(period, len(values)):
-        previous = (
-            values[i] * alpha
-            + previous * (1.0 - alpha)
-        )
-        output[i] = previous
-
-    return output
+    value = values[0]
+    out[0] = value
+    for i in range(1, len(values)):
+        value = alpha * values[i] + (1 - alpha) * value
+        out[i] = value
+    return out
 
 
-# ============================================================
-# ATR
-# ============================================================
-
-def atr_values(candles, period=ATR_PERIOD):
-    count = len(candles)
-    output = [None] * count
-
-    if count < period + 1:
-        return output
-
-    tr = [None] * count
-
-    for i in range(1, count):
-        high = candles[i]["high"]
-        low = candles[i]["low"]
-        previous_close = candles[i - 1]["close"]
-
-        tr[i] = max(
-            high - low,
-            abs(high - previous_close),
-            abs(low - previous_close),
-        )
-
-    previous = sum(tr[1:period + 1]) / period
-    output[period] = previous
-
-    for i in range(period + 1, count):
-        previous = (
-            previous * (period - 1) + tr[i]
-        ) / period
-
-        output[i] = previous
-
-    return output
+def _atr(candles, period):
+    tr = []
+    for i, c in enumerate(candles):
+        if i == 0:
+            tr.append(c["high"] - c["low"])
+        else:
+            prev = candles[i-1]["close"]
+            tr.append(max(c["high"] - c["low"], abs(c["high"] - prev), abs(c["low"] - prev)))
+    return _ema(tr, period)
 
 
-# ============================================================
-# ADX
-# ============================================================
-
-def adx_values(candles, period=14):
-    count = len(candles)
-
-    adx = [None] * count
-    plus_di = [None] * count
-    minus_di = [None] * count
-
-    if count < (period * 2) + 1:
-        return adx, plus_di, minus_di
-
-    tr = [0.0] * count
-    plus_dm = [0.0] * count
-    minus_dm = [0.0] * count
-
-    for i in range(1, count):
-        up = candles[i]["high"] - candles[i - 1]["high"]
-        down = candles[i - 1]["low"] - candles[i]["low"]
-
-        if up > down and up > 0:
-            plus_dm[i] = up
-
-        if down > up and down > 0:
-            minus_dm[i] = down
-
-        tr[i] = max(
-            candles[i]["high"] - candles[i]["low"],
-            abs(candles[i]["high"] - candles[i - 1]["close"]),
-            abs(candles[i]["low"] - candles[i - 1]["close"]),
-        )
-
-    smooth_tr = sum(tr[1:period + 1])
-    smooth_plus = sum(plus_dm[1:period + 1])
-    smooth_minus = sum(minus_dm[1:period + 1])
-
-    dx = [None] * count
-
-    for i in range(period, count):
-        if i > period:
-            smooth_tr += tr[i] - smooth_tr / period
-            smooth_plus += plus_dm[i] - smooth_plus / period
-            smooth_minus += minus_dm[i] - smooth_minus / period
-
-        if smooth_tr <= 0:
+def _adx(candles, period=14):
+    n = len(candles)
+    result = [None] * n
+    if n < period * 2 + 2:
+        return result
+    tr, plus_dm, minus_dm = [0.0], [0.0], [0.0]
+    for i in range(1, n):
+        cur, prev = candles[i], candles[i-1]
+        up, down = cur["high"] - prev["high"], prev["low"] - cur["low"]
+        tr.append(max(cur["high"] - cur["low"], abs(cur["high"] - prev["close"]), abs(cur["low"] - prev["close"])))
+        plus_dm.append(up if up > down and up > 0 else 0.0)
+        minus_dm.append(down if down > up and down > 0 else 0.0)
+    def smooth(vals):
+        out = [None] * n
+        total = sum(vals[1:period+1])
+        out[period] = total
+        for j in range(period+1, n):
+            total = total - total / period + vals[j]
+            out[j] = total
+        return out
+    st, sp, sm = smooth(tr), smooth(plus_dm), smooth(minus_dm)
+    dx = [None] * n
+    for i in range(period, n):
+        if not st[i]:
             continue
-
-        pdi = 100.0 * smooth_plus / smooth_tr
-        mdi = 100.0 * smooth_minus / smooth_tr
-
-        plus_di[i] = pdi
-        minus_di[i] = mdi
-
-        denominator = pdi + mdi
-
-        if denominator > 0:
-            dx[i] = 100.0 * abs(pdi - mdi) / denominator
-
-    valid = [
-        i for i in range(period, count)
-        if dx[i] is not None
-    ]
-
+        pdi, mdi = 100 * sp[i] / st[i], 100 * sm[i] / st[i]
+        den = pdi + mdi
+        dx[i] = 100 * abs(pdi - mdi) / den if den else 0.0
+    valid = [x for x in dx[period:] if x is not None]
     if len(valid) < period:
-        return adx, plus_di, minus_di
-
-    seed = valid[:period]
-    seed_index = seed[-1]
-
-    previous_adx = sum(dx[i] for i in seed) / period
-    adx[seed_index] = previous_adx
-
-    for i in range(seed_index + 1, count):
-        if dx[i] is None:
-            continue
-
-        previous_adx = (
-            previous_adx * (period - 1) + dx[i]
-        ) / period
-
-        adx[i] = previous_adx
-
-    return adx, plus_di, minus_di
+        return result
+    first = next(i for i in range(period, n) if dx[i] is not None)
+    seed = [dx[i] for i in range(first, min(n, first + period)) if dx[i] is not None]
+    if len(seed) < period:
+        return result
+    idx = first + period - 1
+    result[idx] = sum(seed) / period
+    for i in range(idx + 1, n):
+        if dx[i] is not None:
+            result[i] = ((result[i-1] * (period - 1)) + dx[i]) / period
+    return result
 
 
-# ============================================================
-# SUPERTREND
-# ============================================================
-
-def supertrend(
-    candles,
-    period=SUPERTREND_PERIOD,
-    multiplier=SUPERTREND_MULTIPLIER,
-):
-    count = len(candles)
-
-    direction = [None] * count
-    line = [None] * count
-
-    atr = atr_values(candles, period)
-
-    upper = [None] * count
-    lower = [None] * count
-
-    first_valid = None
-
-    for i in range(count):
+def _supertrend(candles, period, multiplier):
+    n = len(candles)
+    atr = _atr(candles, period)
+    trend = [None] * n
+    direction = [0] * n
+    upper_final, lower_final = [None] * n, [None] * n
+    for i, c in enumerate(candles):
         if atr[i] is None:
             continue
-
-        midpoint = (
-            candles[i]["high"] + candles[i]["low"]
-        ) / 2.0
-
-        basic_upper = midpoint + multiplier * atr[i]
-        basic_lower = midpoint - multiplier * atr[i]
-
-        if first_valid is None:
-            first_valid = i
-            upper[i] = basic_upper
-            lower[i] = basic_lower
-            direction[i] = "BULLISH"
-            line[i] = basic_lower
-            continue
-
-        previous_close = candles[i - 1]["close"]
-
-        previous_upper = upper[i - 1]
-        previous_lower = lower[i - 1]
-
-        if previous_upper is None or previous_lower is None:
-            continue
-
-        if (
-            basic_upper < previous_upper
-            or previous_close > previous_upper
-        ):
-            upper[i] = basic_upper
+        mid = (c["high"] + c["low"]) / 2
+        upper, lower = mid + multiplier * atr[i], mid - multiplier * atr[i]
+        if i == 0 or upper_final[i-1] is None:
+            upper_final[i], lower_final[i], direction[i] = upper, lower, 1
         else:
-            upper[i] = previous_upper
-
-        if (
-            basic_lower > previous_lower
-            or previous_close < previous_lower
-        ):
-            lower[i] = basic_lower
-        else:
-            lower[i] = previous_lower
-
-        previous_direction = direction[i - 1]
-
-        if previous_direction == "BULLISH":
-            current = (
-                "BEARISH"
-                if candles[i]["close"] < lower[i]
-                else "BULLISH"
-            )
-        else:
-            current = (
-                "BULLISH"
-                if candles[i]["close"] > upper[i]
-                else "BEARISH"
-            )
-
-        direction[i] = current
-        line[i] = lower[i] if current == "BULLISH" else upper[i]
-
-    return direction, line, atr
+            upper_final[i] = upper if upper < upper_final[i-1] or candles[i-1]["close"] > upper_final[i-1] else upper_final[i-1]
+            lower_final[i] = lower if lower > lower_final[i-1] or candles[i-1]["close"] < lower_final[i-1] else lower_final[i-1]
+            direction[i] = direction[i-1]
+            if direction[i-1] == -1 and c["close"] > upper_final[i]:
+                direction[i] = 1
+            elif direction[i-1] == 1 and c["close"] < lower_final[i]:
+                direction[i] = -1
+        trend[i] = lower_final[i] if direction[i] == 1 else upper_final[i]
+    return direction, trend
 
 
-def make_indicators(candles):
+def _indicators(candles, cfg):
     closes = [c["close"] for c in candles]
-
-    adx, plus_di, minus_di = adx_values(candles, 14)
-    st_direction, st_line, atr = supertrend(candles)
-
-    return {
-        "ema20": ema(closes, EMA_PERIOD),
-        "adx": adx,
-        "plus_di": plus_di,
-        "minus_di": minus_di,
-        "supertrend_direction": st_direction,
-        "supertrend_line": st_line,
-        "atr": atr,
-    }
+    ema = _ema(closes, cfg["ema_period"])
+    atr = _atr(candles, cfg["atr_period"])
+    adx = _adx(candles, 14)
+    st_dir, st_line = _supertrend(candles, cfg["supertrend_period"], cfg["supertrend_multiplier"])
+    return {"ema": ema, "atr": atr, "adx": adx, "st_dir": st_dir, "st_line": st_line}
 
 
-# ============================================================
-# COMPLETE HOURLY CANDLES
-# ============================================================
-
-def aggregate_hourly(candles):
-    grouped = defaultdict(list)
-
-    for candle in candles:
-        t = candle["time"]
-
-        minutes = (
-            t.hour * 60 + t.minute - (9 * 60 + 15)
-        )
-
-        if minutes < 0:
-            continue
-
-        bucket = minutes // 60
-
-        # Only six complete 60-minute buckets fit in session.
-        if bucket >= 6:
-            continue
-
-        grouped[(t.date(), bucket)].append(candle)
-
-    result = []
-
-    for (session_date, bucket), bars in sorted(grouped.items()):
-        bars.sort(key=lambda x: x["time"])
-
-        if len(bars) != 4:
-            continue
-
-        expected_start = datetime.combine(
-            session_date,
-            SESSION_START,
-            tzinfo=IST,
-        ) + timedelta(minutes=bucket * 60)
-
-        expected = [
-            expected_start + timedelta(minutes=15 * j)
-            for j in range(4)
-        ]
-
-        if [b["time"] for b in bars] != expected:
-            continue
-
-        result.append({
-            "time": bars[0]["time"],
-            "open": bars[0]["open"],
-            "high": max(b["high"] for b in bars),
-            "low": min(b["low"] for b in bars),
-            "close": bars[-1]["close"],
-            "volume": sum(b["volume"] for b in bars),
-        })
-
+def _vwap_volume(candles, futures):
+    # VWAP resets each session. Volume baseline compares the same 15m clock slot
+    # across prior sessions to reduce open-vs-midday volume seasonality.
+    fut_by_time = {x["time"]: x for x in futures}
+    session_pv, session_vol, slot_hist = defaultdict(float), defaultdict(float), defaultdict(list)
+    result = {}
+    for c in candles:
+        t = c["time"]
+        day = t.date()
+        typical = (c["high"] + c["low"] + c["close"]) / 3
+        f = fut_by_time.get(t)
+        vol = f["volume"] if f else 0.0
+        session_pv[day] += typical * vol
+        session_vol[day] += vol
+        slot = (t.hour, t.minute)
+        hist = slot_hist[slot]
+        avg = mean(hist[-20:]) if hist else 0.0
+        ratio = vol / avg if avg > 0 else None
+        result[t] = {
+            "vwap": session_pv[day] / session_vol[day] if session_vol[day] > 0 else None,
+            "volume_ratio": ratio, "futures_volume": vol,
+        }
+        if f:
+            hist.append(vol)
     return result
 
 
-# ============================================================
-# COMPLETE DAILY CANDLES
-# ============================================================
-
-def aggregate_daily(candles):
-    grouped = defaultdict(list)
-
-    for candle in candles:
-        grouped[candle["time"].date()].append(candle)
-
-    result = []
-
-    for session_date, bars in sorted(grouped.items()):
-        bars.sort(key=lambda x: x["time"])
-
-        if len(bars) != 25:
-            continue
-
-        expected = [
-            datetime.combine(
-                session_date,
-                SESSION_START,
-                tzinfo=IST,
-            ) + timedelta(minutes=15 * j)
-            for j in range(25)
-        ]
-
-        if [b["time"] for b in bars] != expected:
-            continue
-
-        result.append({
-            "time": bars[0]["time"],
-            "open": bars[0]["open"],
-            "high": max(b["high"] for b in bars),
-            "low": min(b["low"] for b in bars),
-            "close": bars[-1]["close"],
-            "volume": sum(b["volume"] for b in bars),
-        })
-
-    return result
+def _build_context(candles, futures):
+    hourly = _aggregate(candles, "hour")
+    daily = _aggregate(candles, "day")
+    h_ind = _indicators(hourly, {**BASE_INDICATORS, "ema_period": 20, "atr_period": 14, "supertrend_period": 10, "supertrend_multiplier": 3.0})
+    d_ind = _indicators(daily, {**BASE_INDICATORS, "ema_period": 20, "atr_period": 14, "supertrend_period": 10, "supertrend_multiplier": 3.0})
+    return hourly, daily, h_ind, d_ind, _vwap_volume(candles, futures)
 
 
-# ============================================================
-# FUTURES VWAP + ROLLING VOLUME
-# FIX: Volume history no longer resets every session.
-# ============================================================
-
-def session_vwap_and_volume(candles, futures):
-    future_map = {
-        c["time"].isoformat(): c
-        for c in futures
-    }
-
-    vwap_values = [None] * len(candles)
-    volume_ratios = [None] * len(candles)
-
-    cumulative_pv = 0.0
-    cumulative_volume = 0.0
-    current_date = None
-
-    # Previous 20 matched futures candles across sessions.
-    previous_volumes = deque(maxlen=20)
-
-    matched_count = 0
-
-    for i, candle in enumerate(candles):
-        candle_date = candle["time"].date()
-
-        if candle_date != current_date:
-            current_date = candle_date
-            cumulative_pv = 0.0
-            cumulative_volume = 0.0
-
-        future = future_map.get(candle["time"].isoformat())
-
-        if future is None:
-            continue
-
-        matched_count += 1
-
-        volume = future["volume"]
-
-        typical_price = (
-            future["high"] + future["low"] + future["close"]
-        ) / 3.0
-
-        if volume > 0:
-            cumulative_pv += typical_price * volume
-            cumulative_volume += volume
-
-        if cumulative_volume > 0:
-            vwap_values[i] = cumulative_pv / cumulative_volume
-
-        # Compare current volume with previous 20 candles.
-        # Current candle is added only AFTER calculating ratio.
-        if len(previous_volumes) == 20:
-            average_volume = sum(previous_volumes) / 20.0
-
-            if average_volume > 0:
-                volume_ratios[i] = volume / average_volume
-
-        previous_volumes.append(volume)
-
-    return vwap_values, volume_ratios, matched_count
+BASE_INDICATORS = {"ema_period": 20, "atr_period": 14, "supertrend_period": 10, "supertrend_multiplier": 3.0}
 
 
-# ============================================================
-# MULTI-TIMEFRAME CONTEXT
-# ============================================================
-
-def build_context(candles, futures):
-    hourly = aggregate_hourly(candles)
-    daily = aggregate_daily(candles)
-
-    hourly_indicators = make_indicators(hourly)
-    daily_indicators = make_indicators(daily)
-
-    hourly_end_times = [
-        candle_end(c, 60)
-        for c in hourly
-    ]
-
-    daily_end_times = [
-        candle_end(c, 25 * 15)
-        for c in daily
-    ]
-
-    vwap_values, volume_ratios, matched_count = (
-        session_vwap_and_volume(candles, futures)
-    )
-
-    context = []
-
-    for i, candle in enumerate(candles):
-        current_end = candle_end(candle, 15)
-
-        h_index = bisect_right(
-            hourly_end_times, current_end
-        ) - 1
-
-        d_index = bisect_right(
-            daily_end_times, current_end
-        ) - 1
-
-        hourly_direction = None
-        daily_direction = None
-        hourly_adx = None
-        daily_adx = None
-
-        if h_index >= 0:
-            hourly_direction = (
-                hourly_indicators["supertrend_direction"][h_index]
-            )
-            hourly_adx = hourly_indicators["adx"][h_index]
-
-        if d_index >= 0:
-            daily_direction = (
-                daily_indicators["supertrend_direction"][d_index]
-            )
-            daily_adx = daily_indicators["adx"][d_index]
-
-        context.append({
-            "hourly_direction": hourly_direction,
-            "daily_direction": daily_direction,
-            "hourly_adx": hourly_adx,
-            "daily_adx": daily_adx,
-            "vwap": vwap_values[i],
-            "volume_ratio": volume_ratios[i],
-        })
-
-    return context, make_indicators(candles), {
-        "hourly_candles": len(hourly),
-        "daily_candles": len(daily),
-        "futures_matched_candles": matched_count,
-    }
+def _trend_at(bars, inds, when):
+    eligible = [i for i, b in enumerate(bars) if b["end"] <= when]
+    if not eligible:
+        return None
+    i = eligible[-1]
+    if inds["ema"][i] is None or inds["adx"][i] is None or inds["st_dir"][i] == 0:
+        return None
+    if bars[i]["close"] > inds["ema"][i] and inds["st_dir"][i] == 1:
+        return "CALL"
+    if bars[i]["close"] < inds["ema"][i] and inds["st_dir"][i] == -1:
+        return "PUT"
+    return "NEUTRAL"
 
 
-# ============================================================
-# SIGNAL EVALUATION WITH REJECTION REASONS
-# ============================================================
-
-def evaluate_signal(candles, context, indicators, i):
-    if i < 1 or i >= len(candles):
-        return None, "insufficient_history"
-
-    candle = candles[i]
-    previous = candles[i - 1]
-    ctx = context[i]
-
-    ema_now = indicators["ema20"][i]
-    ema_previous = indicators["ema20"][i - 1]
-    atr = indicators["atr"][i]
-    adx = indicators["adx"][i]
-
-    st_direction = indicators["supertrend_direction"][i]
-
-    if any(x is None for x in (
-        ema_now,
-        ema_previous,
-        atr,
-        adx,
-        st_direction,
-    )):
+def _make_signal(candles, ctx, ind, i, cfg):
+    c = candles[i]
+    when = c["time"] + timedelta(minutes=15)
+    hourly, daily, hi, di, vwap_data = ctx
+    htrend = _trend_at(hourly, hi, when)
+    dtrend = _trend_at(daily, di, when)
+    v = vwap_data.get(c["time"], {})
+    required = (ind["ema"][i], ind["atr"][i], ind["adx"][i], ind["st_dir"][i], v.get("vwap"), v.get("volume_ratio"))
+    if any(x is None for x in required):
         return None, "indicators_not_ready"
-
-    if ctx["hourly_direction"] is None or ctx["daily_direction"] is None:
+    if htrend is None or dtrend is None:
         return None, "higher_timeframe_not_ready"
-
-    if ctx["vwap"] is None:
-        return None, "futures_vwap_unavailable"
-
-    if ctx["volume_ratio"] is None:
-        return None, "volume_history_not_ready"
-
-    if atr <= 0:
-        return None, "invalid_atr"
-
-    if adx < ADX_MIN:
-        return None, "adx_below_minimum"
-
-    if ctx["volume_ratio"] < VOLUME_RATIO_MIN:
-        return None, "volume_below_minimum"
-
-    bullish = (
-        st_direction == "BULLISH"
-        and ctx["hourly_direction"] == "BULLISH"
-        and ctx["daily_direction"] == "BULLISH"
-    )
-
-    bearish = (
-        st_direction == "BEARISH"
-        and ctx["hourly_direction"] == "BEARISH"
-        and ctx["daily_direction"] == "BEARISH"
-    )
-
-    if not bullish and not bearish:
+    if htrend != dtrend or htrend not in ("CALL", "PUT"):
         return None, "timeframes_not_aligned"
-
-    bullish_pullback = (
-        candle["close"] > ema_now
-        and (
-            previous["low"] <= ema_previous
-            or candle["low"] <= ema_now
-        )
-    )
-
-    bearish_pullback = (
-        candle["close"] < ema_now
-        and (
-            previous["high"] >= ema_previous
-            or candle["high"] >= ema_now
-        )
-    )
-
-    if bullish and not bullish_pullback:
-        return None, "bullish_ema_pullback_missing"
-
-    if bearish and not bearish_pullback:
-        return None, "bearish_ema_pullback_missing"
-
-    if bullish and candle["close"] <= ctx["vwap"]:
-        return None, "bullish_vwap_not_confirmed"
-
-    if bearish and candle["close"] >= ctx["vwap"]:
-        return None, "bearish_vwap_not_confirmed"
-
-    if bullish:
-        side = "CALL"
-        direction = "BULLISH"
-    else:
-        side = "PUT"
-        direction = "BEARISH"
-
-    reference_entry = candle["close"]
-
+    if ind["adx"][i] < cfg["adx_min"]:
+        return None, "adx_below_minimum"
+    if v["volume_ratio"] < cfg["volume_ratio_min"]:
+        return None, "volume_below_minimum"
+    side = htrend
     if side == "CALL":
-        stop_loss = reference_entry - SL_ATR_MULTIPLIER * atr
-        target = reference_entry + TARGET_ATR_MULTIPLIER * atr
+        pullback = c["low"] <= ind["ema"][i] + cfg["pullback_atr"] * ind["atr"][i]
+        if not pullback or c["close"] <= ind["ema"][i] or c["close"] <= v["vwap"] or ind["st_dir"][i] != 1:
+            return None, "bullish_pullback_or_vwap_missing"
     else:
-        stop_loss = reference_entry + SL_ATR_MULTIPLIER * atr
-        target = reference_entry - TARGET_ATR_MULTIPLIER * atr
-
+        pullback = c["high"] >= ind["ema"][i] - cfg["pullback_atr"] * ind["atr"][i]
+        if not pullback or c["close"] >= ind["ema"][i] or c["close"] >= v["vwap"] or ind["st_dir"][i] != -1:
+            return None, "bearish_pullback_or_vwap_missing"
     return {
-        "signal": side,
-        "direction": direction,
-        "reference_entry": round(reference_entry, 2),
-        "stop_loss": round(stop_loss, 2),
-        "target": round(target, 2),
-        "risk_reward": 2.0,
-        "atr": round(atr, 2),
-        "adx": round(adx, 2),
-        "ema20": round(ema_now, 2),
-        "vwap": round(ctx["vwap"], 2),
-        "volume_ratio": round(ctx["volume_ratio"], 2),
-        "daily_trend": ctx["daily_direction"],
-        "hourly_trend": ctx["hourly_direction"],
-        "fifteen_minute_trend": st_direction,
+        "side": side, "signal_time": c["time"].isoformat(),
+        "signal_close": c["close"], "atr": ind["atr"][i],
+        "adx": ind["adx"][i], "ema": ind["ema"][i],
+        "vwap": v["vwap"], "volume_ratio": v["volume_ratio"],
+        "daily_trend": dtrend, "hourly_trend": htrend,
+        "entry_rule": "NEXT_15M_CANDLE_OPEN",
     }, "confirmed"
 
 
-def make_signal(candles, context, indicators, i):
-    signal, _reason = evaluate_signal(
-        candles, context, indicators, i
-    )
-    return signal
+def _load_data(symbol):
+    idx_resp = get_historical_candles(symbol, timeframe="15m")
+    fut_resp = get_index_futures_candles(symbol, timeframe="15m")
+    idx = _clean_candles(idx_resp)
+    fut = _clean_candles(fut_resp)
+    idx = [c for c in idx if _is_valid_15m(c)]
+    fut = [c for c in fut if _is_valid_15m(c)]
+    if not idx:
+        raise HTTPException(status_code=503, detail=f"{symbol} 15m historical candles unavailable")
+    return idx, fut, idx_resp, fut_resp
 
 
-def calculate_stage_counts(candles, context, indicators, start_index):
-    counts = defaultdict(int)
-
-    for i in range(max(1, start_index), len(candles) - 1):
-        _signal, reason = evaluate_signal(
-            candles, context, indicators, i
-        )
-        counts[reason] += 1
-
-    return dict(counts)
-
-
-# ============================================================
-# DATA LOADING
-# ============================================================
-
-def load_data(symbol):
-    symbol = str(symbol).upper()
-
-    if symbol not in ("NIFTY", "SENSEX"):
-        raise HTTPException(
-            status_code=400,
-            detail="symbol NIFTY ya SENSEX hona chahiye",
-        )
-
-    try:
-        index_response = get_historical_candles(
-            symbol,
-            timeframe="15m",
-        )
-
-        futures_response = get_index_futures_candles(
-            symbol,
-            timeframe="15m",
-        )
-
-    except Exception as exc:
-        raise HTTPException(
-            status_code=503,
-            detail=f"Market data fetch failed: {str(exc)}",
-        )
-
-    if not isinstance(index_response, dict):
-        raise HTTPException(
-            status_code=503,
-            detail="Index candle data unavailable",
-        )
-
-    if not isinstance(futures_response, dict):
-        raise HTTPException(
-            status_code=503,
-            detail="Futures candle data unavailable",
-        )
-
-    if index_response.get("status") != "SUCCESS":
-        raise HTTPException(
-            status_code=503,
-            detail={
-                "message": "Index historical data unavailable",
-                "source": index_response,
-            },
-        )
-
-    if futures_response.get("status") != "SUCCESS":
-        raise HTTPException(
-            status_code=503,
-            detail={
-                "message": "Index futures data unavailable",
-                "source": futures_response,
-            },
-        )
-
-    index_candles = closed_15m_candles(
-        clean_candles(index_response)
-    )
-
-    futures_candles = closed_15m_candles(
-        clean_candles(futures_response)
-    )
-
-    if len(index_candles) < 150:
-        raise HTTPException(
-            status_code=503,
-            detail=(
-                "15-minute index candles insufficient. "
-                f"Available: {len(index_candles)}, required: 150"
-            ),
-        )
-
-    if not futures_candles:
-        raise HTTPException(
-            status_code=503,
-            detail="Futures candles unavailable after validation",
-        )
-
-    return index_candles, futures_candles
-
-
-# ============================================================
-# DATA LABEL
-# ============================================================
-
-def get_data_label(candles, now=None):
-    now = now or datetime.now(IST)
-
-    if not candles:
-        return "DATA_UNAVAILABLE"
-
-    latest_date = candles[-1]["time"].date()
-
-    if (
-        latest_date == now.date()
-        and now.weekday() < 5
-        and SESSION_START <= now.time() < SESSION_END
-    ):
-        return "LATEST CLOSED CANDLE"
-
-    return "PREVIOUS SESSION DATA"
-
-
-def wait_response(symbol, candles, reason, data_label):
-    latest = candles[-1] if candles else None
-
-    return {
-        "status": "SUCCESS",
-        "symbol": symbol,
-        "strategy": STRATEGY_NAME,
-        "signal": "WAIT",
-        "direction": "NEUTRAL",
-        "entry": None,
-        "entry_price": None,
-        "stop_loss": None,
-        "target": None,
-        "risk_reward": None,
-        "reason": reason,
-        "data_label": data_label,
-        "latest_candle_time": (
-            latest["time"].isoformat() if latest else None
-        ),
-        "paper_only": PAPER_ONLY,
-        "auto_order": AUTO_ORDER,
-    }
-
-
-# ============================================================
-# HEALTH
-# ============================================================
-
-@router.get("/api/algo/health")
-def algo_health():
-    return {
-        "status": "ok",
-        "strategy": STRATEGY_NAME,
-        "mode": "PAPER_ONLY",
-        "paper_only": True,
-        "auto_order": False,
-        "supported_symbols": ["NIFTY", "SENSEX"],
-        "timeframes": ["15m", "1h", "Daily"],
-        "entry_rule": "Next 15-minute candle open in backtest",
-        "volume_rule": "Previous 20 matched futures candles",
-    }
-
-
-# ============================================================
-# SIGNAL API
-# ============================================================
-
-@router.get("/api/algo/signal")
-def algo_signal(symbol: str = Query("NIFTY")):
-    symbol = str(symbol).upper()
-
-    if symbol not in ("NIFTY", "SENSEX"):
-        raise HTTPException(
-            status_code=400,
-            detail="symbol NIFTY ya SENSEX hona chahiye",
-        )
-
-    candles, futures = load_data(symbol)
-
-    context, indicators, diagnostics = build_context(
-        candles, futures
-    )
-
-    data_label = get_data_label(candles)
-    latest_index = len(candles) - 1
-
-    signal, rejection = evaluate_signal(
-        candles, context, indicators, latest_index
-    )
-
-    if signal is None:
-        response = wait_response(
-            symbol,
-            candles,
-            f"Confirmation missing: {rejection}",
-            data_label,
-        )
-        response["diagnostics"] = diagnostics
-        response["last_filter"] = rejection
-        return response
-
-    latest = candles[-1]
-
-    return {
-        "status": "SUCCESS",
-        "symbol": symbol,
-        "strategy": STRATEGY_NAME,
-        "signal": signal["signal"],
-        "direction": signal["direction"],
-        "entry": signal["reference_entry"],
-        "entry_price": signal["reference_entry"],
-        "entry_type": "REFERENCE PRICE - next candle confirmation required",
-        "stop_loss": signal["stop_loss"],
-        "target": signal["target"],
-        "risk_reward": signal["risk_reward"],
-        "atr": signal["atr"],
-        "adx": signal["adx"],
-        "ema20": signal["ema20"],
-        "vwap": signal["vwap"],
-        "volume_ratio": signal["volume_ratio"],
-        "confirmation": {
-            "daily": signal["daily_trend"],
-            "one_hour": signal["hourly_trend"],
-            "fifteen_minute": signal["fifteen_minute_trend"],
-        },
-        "diagnostics": diagnostics,
-        "latest_candle_time": latest["time"].isoformat(),
-        "data_label": data_label,
-        "paper_only": PAPER_ONLY,
-        "auto_order": AUTO_ORDER,
-        "reason": (
-            "All three timeframes aligned. "
-            "Next candle and option premium must be verified."
-        ),
-    }
-
-
-# ============================================================
-# BACKTEST SIMULATION
-# ============================================================
-
-def simulate_trade(
-    candles,
-    side,
-    entry_index,
-    entry_price,
-    atr,
-    max_hold,
-    costs_points,
-):
-    if atr is None or atr <= 0:
+def _trade_sim(candles, i, signal, cfg, costs_points=0.0):
+    if i + 1 >= len(candles):
         return None
-
+    entry_i = i + 1
+    entry = candles[entry_i]["open"]
+    atr = signal["atr"]
+    side = signal["side"]
+    sl_dist, target_dist = cfg["sl_atr"] * atr, cfg["target_atr"] * atr
     if side == "CALL":
-        stop_loss = entry_price - SL_ATR_MULTIPLIER * atr
-        target = entry_price + TARGET_ATR_MULTIPLIER * atr
-        sign = 1.0
+        sl, target = entry - sl_dist, entry + target_dist
     else:
-        stop_loss = entry_price + SL_ATR_MULTIPLIER * atr
-        target = entry_price - TARGET_ATR_MULTIPLIER * atr
-        sign = -1.0
-
-    last_index = min(
-        len(candles) - 1,
-        entry_index + max_hold - 1,
-    )
-
-    exit_price = None
-    exit_index = None
-    exit_reason = None
-    exit_at_open = False
-
-    for j in range(entry_index, last_index + 1):
+        sl, target = entry + sl_dist, entry - target_dist
+    end_i = min(len(candles) - 1, entry_i + cfg["max_hold_bars"] - 1)
+    exit_price, exit_i, reason = candles[end_i]["close"], end_i, "TIME_EXIT"
+    for j in range(entry_i, end_i + 1):
         bar = candles[j]
-
         if side == "CALL":
-            if bar["open"] <= stop_loss:
-                exit_price = bar["open"]
-                exit_reason = "STOP_LOSS_GAP"
-                exit_at_open = True
-            elif bar["open"] >= target:
-                exit_price = bar["open"]
-                exit_reason = "TARGET_GAP"
-                exit_at_open = True
-            elif bar["low"] <= stop_loss and bar["high"] >= target:
-                exit_price = stop_loss
-                exit_reason = "STOP_LOSS_BOTH_HIT"
-            elif bar["low"] <= stop_loss:
-                exit_price = stop_loss
-                exit_reason = "STOP_LOSS"
-            elif bar["high"] >= target:
-                exit_price = target
-                exit_reason = "TARGET"
-
+            if bar["open"] <= sl:
+                exit_price, exit_i, reason = bar["open"], j, "STOP_GAP"
+                break
+            if bar["open"] >= target:
+                exit_price, exit_i, reason = target, j, "TARGET_GAP"
+                break
+            hit_sl, hit_target = bar["low"] <= sl, bar["high"] >= target
         else:
-            if bar["open"] >= stop_loss:
-                exit_price = bar["open"]
-                exit_reason = "STOP_LOSS_GAP"
-                exit_at_open = True
-            elif bar["open"] <= target:
-                exit_price = bar["open"]
-                exit_reason = "TARGET_GAP"
-                exit_at_open = True
-            elif bar["high"] >= stop_loss and bar["low"] <= target:
-                exit_price = stop_loss
-                exit_reason = "STOP_LOSS_BOTH_HIT"
-            elif bar["high"] >= stop_loss:
-                exit_price = stop_loss
-                exit_reason = "STOP_LOSS"
-            elif bar["low"] <= target:
-                exit_price = target
-                exit_reason = "TARGET"
-
-        if exit_price is not None:
-            exit_index = j
+            if bar["open"] >= sl:
+                exit_price, exit_i, reason = bar["open"], j, "STOP_GAP"
+                break
+            if bar["open"] <= target:
+                exit_price, exit_i, reason = target, j, "TARGET_GAP"
+                break
+            hit_sl, hit_target = bar["high"] >= sl, bar["low"] <= target
+        if hit_sl:  # conservative if both levels touched in one OHLC candle
+            exit_price, exit_i, reason = sl, j, "STOP_LOSS"
             break
-
-    if exit_price is None:
-        exit_index = last_index
-        exit_price = candles[last_index]["close"]
-        exit_reason = "MAX_HOLD"
-
-    gross_points = (exit_price - entry_price) * sign
-    net_points = gross_points - costs_points
-
-    exit_candle = candles[exit_index]
-    exit_start = exit_candle["time"]
-    exit_end = candle_end(exit_candle, 15)
-
-    # OHLC candles cannot tell the exact intrabar execution time.
-    # For intrabar SL/target, report the candle close boundary.
-    # For a gap exit at open, report the candle start.
-    estimated_exit_time = (
-        exit_start if exit_at_open else exit_end
-    )
-
+        if hit_target:
+            exit_price, exit_i, reason = target, j, "TARGET"
+            break
+    gross = (exit_price - entry) if side == "CALL" else (entry - exit_price)
+    net = gross - max(0.0, costs_points)
     return {
-        "side": side,
-        "entry_time": candles[entry_index]["time"].isoformat(),
-        "exit_time": estimated_exit_time.isoformat(),
-        "exit_candle_start": exit_start.isoformat(),
-        "exit_candle_end": exit_end.isoformat(),
-        "exit_time_precision": (
-            "CANDLE_OPEN" if exit_at_open
-            else "15M_CANDLE_BOUNDARY_ESTIMATE"
-        ),
-        "entry_price": round(entry_price, 2),
-        "exit_price": round(exit_price, 2),
-        "stop_loss": round(stop_loss, 2),
-        "target": round(target, 2),
-        "gross_points": round(gross_points, 2),
-        "costs_points": round(costs_points, 2),
-        "net_points": round(net_points, 2),
-        "exit_reason": exit_reason,
-        "holding_candles": exit_index - entry_index + 1,
-        "result": "WIN" if net_points > 0 else "LOSS",
-        "_exit_index": exit_index,
+        "side": side, "entry_time": candles[entry_i]["time"].isoformat(),
+        "entry_price": round(entry, 2), "stop_loss": round(sl, 2),
+        "target": round(target, 2), "exit_time": candles[exit_i]["time"].isoformat(),
+        "exit_price": round(exit_price, 2), "exit_reason": reason,
+        "gross_points": round(gross, 2), "net_points": round(net, 2),
+        "bars_held": exit_i - entry_i + 1,
     }
 
 
-# ============================================================
-# BACKTEST API
-# ============================================================
+def _run_backtest(candles, futures, cfg, costs_points=0.0, start=0, end=None):
+    end = len(candles) if end is None else min(end, len(candles))
+    work = candles[:end]
+    ind = _indicators(work, cfg)
+    ctx = _build_context(work, futures)
+    counts = defaultdict(int)
+    trades, next_allowed = [], start
+    for i in range(max(start, 1), end - 1):
+        if i < next_allowed:
+            continue
+        signal, reason = _make_signal(work, ctx, ind, i, cfg)
+        counts[reason] += 1
+        if signal:
+            trade = _trade_sim(work, i, signal, cfg, costs_points)
+            if trade:
+                trades.append(trade)
+                # Prevent overlapping trades; after exit, wait for a new signal.
+                exit_dt = _parse_time(trade["exit_time"])
+                next_allowed = next((k for k in range(i + 1, end) if work[k]["time"] > exit_dt), end)
+    wins = [t for t in trades if t["net_points"] > 0]
+    losses = [t for t in trades if t["net_points"] <= 0]
+    gp = sum(t["net_points"] for t in wins)
+    gl = abs(sum(t["net_points"] for t in losses))
+    return {
+        "total_trades": len(trades), "winning_trades": len(wins),
+        "losing_trades": len(losses),
+        "win_rate_pct": round(100 * len(wins) / len(trades), 2) if trades else 0.0,
+        "gross_profit_points": round(gp, 2), "gross_loss_points": round(gl, 2),
+        "net_points": round(sum(t["net_points"] for t in trades), 2),
+        "profit_factor": round(gp / gl, 3) if gl else (None if not gp else "INF"),
+        "stage_counts": dict(counts), "trades": trades,
+    }
 
-@router.get("/api/algo/backtest")
-def algo_backtest(
+
+def _config(symbol, overrides=None):
+    cfg = dict(SYMBOL_CONFIG[symbol])
+    if overrides:
+        for k in ("adx_min", "volume_ratio_min", "sl_atr", "target_atr"):
+            if k in overrides:
+                cfg[k] = float(overrides[k])
+    return cfg
+
+
+def _trim_days(candles, days):
+    if not candles:
+        return candles
+    cutoff = candles[-1]["time"] - timedelta(days=days)
+    return [c for c in candles if c["time"] >= cutoff]
+
+
+@router.get("/api/algo/v2/health")
+def algo_v2_health():
+    return {
+        "status": "ok", "strategy": "MTF Supertrend + VWAP + ADX + EMA20 Pullback + Futures Volume",
+        "version": "V2", "paper_only": PAPER_ONLY, "auto_order": AUTO_ORDER,
+        "symbols": list(SYMBOL_CONFIG), "symbol_specific_parameters": True,
+    }
+
+
+@router.get("/api/algo/v2/signal")
+def algo_v2_signal(symbol: str = Query("NIFTY")):
+    symbol = symbol.upper()
+    if symbol not in SYMBOL_CONFIG:
+        raise HTTPException(status_code=400, detail="symbol must be NIFTY or SENSEX")
+    candles, futures, _, fut_resp = _load_data(symbol)
+    cfg = _config(symbol)
+    ind = _indicators(candles, cfg)
+    ctx = _build_context(candles, futures)
+    for i in range(len(candles) - 1, 0, -1):
+        sig, reason = _make_signal(candles, ctx, ind, i, cfg)
+        if reason == "confirmed":
+            return {
+                "status": "SUCCESS", "symbol": symbol, "strategy": "Algo V2",
+                "data_label": "PREVIOUS SESSION DATA" if candles[-1]["time"].date() < datetime.now(IST).date() or datetime.now(IST).time() >= SESSION_END else "LATEST COMPLETED CANDLE",
+                "signal": sig["side"], "details": sig,
+                "parameters": cfg, "paper_only": True,
+                "futures_data_status": fut_resp.get("status") if isinstance(fut_resp, dict) else None,
+                "warning": "Signal is based on completed index candles; it is not an option-premium quote.",
+            }
+        if reason not in ("higher_timeframe_not_ready", "indicators_not_ready"):
+            break
+    last = candles[-1]
+    return {
+        "status": "SUCCESS", "symbol": symbol, "strategy": "Algo V2",
+        "data_label": "PREVIOUS SESSION DATA" if last["time"].date() < datetime.now(IST).date() or datetime.now(IST).time() >= SESSION_END else "LATEST COMPLETED CANDLE",
+        "signal": "WAIT", "reason": reason,
+        "last_candle_time": last["time"].isoformat(), "last_close": last["close"],
+        "parameters": cfg, "paper_only": True,
+        "message": "No fully confirmed multi-timeframe setup. Do not force a trade.",
+    }
+
+
+@router.get("/api/algo/v2/backtest")
+def algo_v2_backtest(
     symbol: str = Query("NIFTY"),
     lookback_days: int = Query(90, ge=30, le=365),
-    costs_points: float = Query(2.0, ge=0, le=100),
-    max_hold: int = Query(50, ge=1, le=500),
+    costs_points: float = Query(0.0, ge=0.0, le=100.0),
 ):
-    symbol = str(symbol).upper()
-
-    if symbol not in ("NIFTY", "SENSEX"):
-        raise HTTPException(
-            status_code=400,
-            detail="symbol NIFTY ya SENSEX hona chahiye",
-        )
-
-    candles, futures = load_data(symbol)
-
-    context, indicators, diagnostics = build_context(
-        candles, futures
-    )
-
-    cutoff = candles[-1]["time"] - timedelta(days=lookback_days)
-
-    start_index = next(
-        (
-            i for i, candle in enumerate(candles)
-            if candle["time"] >= cutoff
-        ),
-        None,
-    )
-
-    if start_index is None:
-        raise HTTPException(
-            status_code=503,
-            detail="Selected lookback period has no candles",
-        )
-
-    stage_counts = calculate_stage_counts(
-        candles, context, indicators, start_index
-    )
-
-    trades = []
-    i = max(start_index, 1)
-
-    while i < len(candles) - 1:
-        signal = make_signal(
-            candles, context, indicators, i
-        )
-
-        if signal is None:
-            i += 1
-            continue
-
-        entry_index = i + 1
-        entry_price = candles[entry_index]["open"]
-
-        trade = simulate_trade(
-            candles=candles,
-            side=signal["signal"],
-            entry_index=entry_index,
-            entry_price=entry_price,
-            atr=signal["atr"],
-            max_hold=max_hold,
-            costs_points=costs_points,
-        )
-
-        if trade is None:
-            i += 1
-            continue
-
-        exit_index = trade.pop("_exit_index")
-        trades.append(trade)
-
-        # Do not allow overlapping positions.
-        i = max(exit_index + 1, i + 1)
-
-    total = len(trades)
-
-    wins = sum(
-        1 for t in trades if t["net_points"] > 0
-    )
-
-    losses = total - wins
-
-    gross_profit = sum(
-        t["gross_points"] for t in trades
-        if t["gross_points"] > 0
-    )
-
-    gross_loss = abs(sum(
-        t["gross_points"] for t in trades
-        if t["gross_points"] < 0
-    ))
-
-    net_points = sum(
-        t["net_points"] for t in trades
-    )
-
-    win_rate = wins / total * 100.0 if total else 0.0
-
-    profit_factor = (
-        gross_profit / gross_loss
-        if gross_loss > 0 else None
-    )
-
+    symbol = symbol.upper()
+    if symbol not in SYMBOL_CONFIG:
+        raise HTTPException(status_code=400, detail="symbol must be NIFTY or SENSEX")
+    candles, futures, _, _ = _load_data(symbol)
+    candles = _trim_days(candles, lookback_days)
+    if len(candles) < 300:
+        raise HTTPException(status_code=503, detail=f"Insufficient candles: {len(candles)}")
+    result = _run_backtest(candles, futures, _config(symbol), costs_points)
     return {
-        "status": "SUCCESS",
-        "symbol": symbol,
-        "strategy": STRATEGY_NAME,
-        "mode": "HISTORICAL_BACKTEST",
+        "status": "SUCCESS", "symbol": symbol, "strategy": "Algo V2",
+        "lookback_days": lookback_days, "candles_15m": len(candles),
+        "futures_matched": sum(1 for c in candles if any(f["time"] == c["time"] for f in futures)),
+        "parameters": _config(symbol), "costs_points_per_trade": costs_points,
+        **result,
+        "warning": "Underlying index points, not options P&L. Brokerage, taxes, spread, slippage and overnight gap execution may differ. Same-candle SL/target uses conservative stop-first logic.",
+    }
+
+
+@router.get("/api/algo/v2/optimize")
+def algo_v2_optimize(
+    symbol: str = Query("NIFTY"),
+    lookback_days: int = Query(90, ge=60, le=365),
+    costs_points: float = Query(0.0, ge=0.0, le=100.0),
+):
+    symbol = symbol.upper()
+    if symbol not in SYMBOL_CONFIG:
+        raise HTTPException(status_code=400, detail="symbol must be NIFTY or SENSEX")
+    candles, futures, _, _ = _load_data(symbol)
+    candles = _trim_days(candles, lookback_days)
+    if len(candles) < 500:
+        raise HTTPException(status_code=503, detail=f"Need at least 500 completed candles; received {len(candles)}")
+    split = int(len(candles) * 0.65)
+    base = _config(symbol)
+    candidates = []
+    for grid in OPTIMIZE_GRID:
+        cfg = _config(symbol, grid)
+        train = _run_backtest(candles[:split], futures, cfg, costs_points)
+        # Do not select a candidate with too few training trades.
+        score = train["net_points"] if train["total_trades"] >= 5 else -1e12
+        candidates.append({"parameters": cfg, "training": {k: train[k] for k in ("total_trades", "win_rate_pct", "net_points", "profit_factor")}, "_score": score})
+    candidates.sort(key=lambda x: x["_score"], reverse=True)
+    selected = candidates[0]
+    enough_train = selected["_score"] > -1e11
+    chosen_cfg = selected["parameters"] if enough_train else base
+    # Evaluate only once on the chronologically later holdout segment.
+    test = _run_backtest(candles, futures, chosen_cfg, costs_points, start=split, end=len(candles))
+    for item in candidates:
+        item.pop("_score", None)
+    return {
+        "status": "SUCCESS", "symbol": symbol, "strategy": "Algo V2 walk-forward parameter check",
+        "lookback_days": lookback_days, "candles_15m": len(candles),
+        "split": {"training_candles": split, "out_of_sample_candles": len(candles) - split, "training_fraction": 0.65},
+        "baseline_parameters": base,
+        "selected_parameters": chosen_cfg,
+        "selection_status": "TRAINING_WINNER" if enough_train else "INSUFFICIENT_TRAINING_TRADES_BASELINE_RETAINED",
+        "training_candidates": candidates,
+        "out_of_sample": {k: test[k] for k in ("total_trades", "winning_trades", "losing_trades", "win_rate_pct", "gross_profit_points", "gross_loss_points", "net_points", "profit_factor", "stage_counts", "trades")},
+        "note": "The later 35% segment is not used to choose parameters. Treat it as a holdout, not a guarantee. Do not deploy a parameter set from a tiny sample; paper-test it on fresh sessions.",
         "paper_only": True,
-        "auto_order": False,
-        "lookback_days": lookback_days,
-        "candles_15m": len(candles),
-        "candles_used": len(candles) - start_index,
-        "candles_1h": diagnostics["hourly_candles"],
-        "candles_daily": diagnostics["daily_candles"],
-        "futures_matched_candles": diagnostics["futures_matched_candles"],
-        "total_trades": total,
-        "winning_trades": wins,
-        "losing_trades": losses,
-        "win_rate_pct": round(win_rate, 2),
-        "gross_profit_points": round(gross_profit, 2),
-        "gross_loss_points": round(gross_loss, 2),
-        "net_points": round(net_points, 2),
-        "profit_factor": (
-            round(profit_factor, 2)
-            if profit_factor is not None else None
-        ),
-        "costs_points_per_trade": costs_points,
-        "max_hold_15m_candles": max_hold,
-        "entry_rule": "Next 15-minute candle open",
-        "exit_rule": (
-            "Stop-loss/target. If both hit in one candle, "
-            "stop-loss is assumed first."
-        ),
-        "stage_counts": stage_counts,
-        "data_label": get_data_label(candles),
-        "trades": trades,
-        "warning": (
-            "Underlying index points only, not option premium P&L. "
-            "OHLC data cannot identify exact intrabar execution time. "
-            "Brokerage, slippage, spread, expiry effects and overnight "
-            "gap risk are not fully modelled. No future profit or "
-            "70% win-rate guarantee. Paper testing is required."
-        ),
     }
