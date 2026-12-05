@@ -1140,3 +1140,234 @@ def backtest_supertrend_api(
             502,
             "Supertrend backtest failed: " + str(exc),
         )
+# ================================================================
+# SUPERTREND DIAGNOSTIC - FIND WHY ENTRIES ARE NOT TRIGGERING
+# Existing strategies remain unchanged.
+# ================================================================
+
+@router.get("/api/tools/diagnostic-supertrend")
+def diagnostic_supertrend_api(
+    symbol: str = Query("NIFTY"),
+    days: int = Query(90, ge=30, le=90),
+    adx_min: float = Query(20, ge=10, le=40),
+):
+    symbol = symbol.upper().strip()
+
+    if symbol not in VALID_SYMBOLS:
+        raise HTTPException(400, "symbol NIFTY या SENSEX होना चाहिए")
+
+    try:
+        historical = get_historical_candles(symbol, "15m")
+        raw = (
+            historical.get("candles") or []
+            if isinstance(historical, dict)
+            else historical
+        )
+
+        if not isinstance(raw, list):
+            raise HTTPException(502, "Historical candles format invalid")
+
+        now = datetime.now(IST)
+        cutoff = now - timedelta(days=days)
+        candles = []
+
+        for c in raw:
+            if not isinstance(c, dict):
+                continue
+
+            t = _dt(c.get("time"))
+            if t is None or t < cutoff or t > now:
+                continue
+
+            end = min(
+                t + timedelta(minutes=15),
+                t.replace(hour=15, minute=30, second=0, microsecond=0),
+            )
+            if end <= now:
+                candles.append(c)
+
+        candles.sort(key=lambda x: _dt(x.get("time")))
+
+        if len(candles) < 150:
+            raise HTTPException(
+                502,
+                "15m historical candles kam hain: " + str(len(candles)),
+            )
+
+        hourly = _st_aggregate_15m(candles, "1h")
+        daily = _st_aggregate_15m(candles, "1d")
+
+        st15, atr15 = _st_supertrend(candles)
+        st1h, _ = _st_supertrend(hourly)
+        std, _ = _st_supertrend(daily)
+
+        adx = _st_adx(candles)
+        close = [_num(c.get("close")) for c in candles]
+        high = [_num(c.get("high")) for c in candles]
+        low = [_num(c.get("low")) for c in candles]
+        volume = [
+            _num(c.get("volume"), 0.0) or 0.0 for c in candles
+        ]
+
+        ema20 = _st_ema(close, 20)
+        vwap = _st_vwap(candles)
+
+        avgvol = [None] * len(candles)
+        for i in range(19, len(candles)):
+            avgvol[i] = sum(volume[i - 19:i + 1]) / 20.0
+
+        counts = {
+            "checked_candles": 0,
+            "indicators_ready": 0,
+            "hourly_daily_trend_available": 0,
+            "all_three_trends_aligned": 0,
+            "adx_pass": 0,
+            "vwap_pass": 0,
+            "pullback_pass": 0,
+            "breakout_pass": 0,
+            "volume_pass": 0,
+            "complete_entry_conditions": 0,
+        }
+
+        details = {
+            "bullish_aligned": 0,
+            "bearish_aligned": 0,
+            "adx_values_available": 0,
+            "adx_above_threshold": 0,
+            "vwap_values_available": 0,
+            "volume_zero_candles": sum(1 for v in volume if v <= 0),
+            "volume_average_unavailable": 0,
+            "volume_above_average": 0,
+            "pullback_bullish": 0,
+            "pullback_bearish": 0,
+            "breakout_bullish": 0,
+            "breakout_bearish": 0,
+        }
+
+        for i in range(80, len(candles) - 2):
+            counts["checked_candles"] += 1
+
+            if (
+                st15[i] is None
+                or atr15[i] is None
+                or adx[i] is None
+                or vwap[i] is None
+                or ema20[i] is None
+                or avgvol[i] is None
+                or close[i] is None
+                or high[i - 1] is None
+                or low[i - 1] is None
+                or ema20[i - 1] is None
+            ):
+                continue
+
+            counts["indicators_ready"] += 1
+
+            stamp = _dt(candles[i].get("time")) + timedelta(minutes=15)
+            hdir = _st_previous_trend(hourly, st1h, stamp, 60)
+            ddir = _st_previous_trend(daily, std, stamp, 375)
+
+            if hdir is None or ddir is None:
+                continue
+
+            counts["hourly_daily_trend_available"] += 1
+
+            bullish = st15[i] == 1 and hdir == 1 and ddir == 1
+            bearish = st15[i] == -1 and hdir == -1 and ddir == -1
+
+            if not bullish and not bearish:
+                continue
+
+            counts["all_three_trends_aligned"] += 1
+
+            if bullish:
+                details["bullish_aligned"] += 1
+            else:
+                details["bearish_aligned"] += 1
+
+            if adx[i] is not None:
+                details["adx_values_available"] += 1
+
+            if adx[i] < adx_min:
+                continue
+
+            counts["adx_pass"] += 1
+            details["adx_above_threshold"] += 1
+
+            if bullish and close[i] <= vwap[i]:
+                continue
+            if bearish and close[i] >= vwap[i]:
+                continue
+
+            counts["vwap_pass"] += 1
+            details["vwap_values_available"] += 1
+
+            if bullish:
+                pullback = low[i - 1] <= ema20[i - 1]
+                if pullback:
+                    details["pullback_bullish"] += 1
+            else:
+                pullback = high[i - 1] >= ema20[i - 1]
+                if pullback:
+                    details["pullback_bearish"] += 1
+
+            if not pullback:
+                continue
+
+            counts["pullback_pass"] += 1
+
+            if bullish:
+                breakout = close[i] > high[i - 1]
+            else:
+                breakout = close[i] < low[i - 1]
+
+            if not breakout:
+                continue
+
+            counts["breakout_pass"] += 1
+            details[
+                "breakout_bullish" if bullish else "breakout_bearish"
+            ] += 1
+
+            if avgvol[i] <= 0:
+                details["volume_average_unavailable"] += 1
+                continue
+
+            if volume[i] <= 0:
+                continue
+
+            if volume[i] <= avgvol[i]:
+                continue
+
+            counts["volume_pass"] += 1
+            details["volume_above_average"] += 1
+            counts["complete_entry_conditions"] += 1
+
+        return {
+            "status": "SUCCESS",
+            "symbol": symbol,
+            "strategy": "MTF Supertrend + VWAP + ADX + EMA20 Pullback + Volume",
+            "lookback_days": days,
+            "candles_15m": len(candles),
+            "candles_1h": len(hourly),
+            "candles_daily": len(daily),
+            "adx_min": adx_min,
+            "stage_counts": counts,
+            "diagnostic_details": details,
+            "likely_issue": (
+                "All entry conditions passed. Check backtest execution logic."
+                if counts["complete_entry_conditions"] > 0
+                else "The stage_counts show which condition is filtering out entries."
+            ),
+            "trading_signal_allowed": False,
+            "data_label": "HISTORICAL DIAGNOSTIC - NOT LIVE",
+            "updated_at": datetime.now(IST).isoformat(),
+        }
+
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(
+            502,
+            "Supertrend diagnostic failed: " + str(exc),
+        )
