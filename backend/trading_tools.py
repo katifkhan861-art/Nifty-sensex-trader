@@ -661,3 +661,482 @@ def option_premium_api(
         ),
         "updated_at": datetime.now(IST).isoformat(),
     }
+# ================================================================
+# EXPERIMENTAL STRATEGY:
+# MULTI-TIMEFRAME SUPERTREND + VWAP + ADX + PULLBACK
+# ================================================================
+
+def _st_aggregate_15m(candles, mode):
+    groups = {}
+
+    for c in candles:
+        t = _dt(c.get("time"))
+        if t is None:
+            continue
+
+        if mode == "1h":
+            mins = t.hour * 60 + t.minute - 555
+            key = (t.date().isoformat(), max(0, mins // 60))
+        else:
+            key = t.date().isoformat()
+
+        if key not in groups:
+            groups[key] = {
+                "time": t.isoformat(),
+                "open": _num(c.get("open")),
+                "high": _num(c.get("high")),
+                "low": _num(c.get("low")),
+                "close": _num(c.get("close")),
+                "volume": _num(c.get("volume"), 0.0) or 0.0,
+            }
+        else:
+            g = groups[key]
+            g["high"] = max(g["high"], _num(c.get("high"), g["high"]))
+            g["low"] = min(g["low"], _num(c.get("low"), g["low"]))
+            g["close"] = _num(c.get("close"), g["close"])
+            g["volume"] += _num(c.get("volume"), 0.0) or 0.0
+
+    return [groups[k] for k in sorted(groups)]
+
+
+def _st_supertrend(candles, period=10, multiplier=3.0):
+    n = len(candles)
+    result = [None] * n
+    atr = [None] * n
+
+    if n <= period:
+        return result, atr
+
+    h = [_num(c.get("high")) for c in candles]
+    l = [_num(c.get("low")) for c in candles]
+    cl = [_num(c.get("close")) for c in candles]
+
+    tr = [0.0] * n
+
+    for i in range(1, n):
+        tr[i] = max(
+            h[i] - l[i],
+            abs(h[i] - cl[i - 1]),
+            abs(l[i] - cl[i - 1]),
+        )
+
+    atr[period] = sum(tr[1:period + 1]) / period
+
+    for i in range(period + 1, n):
+        atr[i] = (
+            atr[i - 1] * (period - 1) + tr[i]
+        ) / period
+
+    upper = [None] * n
+    lower = [None] * n
+    direction = [None] * n
+
+    for i in range(period, n):
+        mid = (h[i] + l[i]) / 2
+        basic_upper = mid + multiplier * atr[i]
+        basic_lower = mid - multiplier * atr[i]
+
+        if i == period:
+            upper[i] = basic_upper
+            lower[i] = basic_lower
+            direction[i] = 1 if cl[i] >= mid else -1
+        else:
+            upper[i] = (
+                basic_upper
+                if basic_upper < upper[i - 1]
+                or cl[i - 1] > upper[i - 1]
+                else upper[i - 1]
+            )
+
+            lower[i] = (
+                basic_lower
+                if basic_lower > lower[i - 1]
+                or cl[i - 1] < lower[i - 1]
+                else lower[i - 1]
+            )
+
+            if direction[i - 1] == 1:
+                direction[i] = -1 if cl[i] < lower[i] else 1
+            else:
+                direction[i] = 1 if cl[i] > upper[i] else -1
+
+        result[i] = direction[i]
+
+    return result, atr
+
+
+def _st_adx(candles, period=14):
+    n = len(candles)
+    output = [None] * n
+
+    if n <= period * 2:
+        return output
+
+    h = [_num(c.get("high")) for c in candles]
+    l = [_num(c.get("low")) for c in candles]
+    c = [_num(x.get("close")) for x in candles]
+
+    tr = [0.0] * n
+    plus = [0.0] * n
+    minus = [0.0] * n
+
+    for i in range(1, n):
+        tr[i] = max(
+            h[i] - l[i],
+            abs(h[i] - c[i - 1]),
+            abs(l[i] - c[i - 1]),
+        )
+
+        up = h[i] - h[i - 1]
+        down = l[i - 1] - l[i]
+
+        plus[i] = up if up > down and up > 0 else 0.0
+        minus[i] = down if down > up and down > 0 else 0.0
+
+    atr = sum(tr[1:period + 1])
+    p = sum(plus[1:period + 1])
+    m = sum(minus[1:period + 1])
+    dx = []
+
+    for i in range(period, n):
+        if i > period:
+            atr = atr - atr / period + tr[i]
+            p = p - p / period + plus[i]
+            m = m - m / period + minus[i]
+
+        if atr <= 0 or p + m <= 0:
+            dx.append(0.0)
+        else:
+            pdi = 100 * p / atr
+            mdi = 100 * m / atr
+            dx.append(100 * abs(pdi - mdi) / (pdi + mdi))
+
+    if len(dx) < period:
+        return output
+
+    value = sum(dx[:period]) / period
+    output[period * 2 - 1] = value
+
+    for j in range(period, len(dx)):
+        value = (value * (period - 1) + dx[j]) / period
+        output[period + j] = value
+
+    return output
+
+
+def _st_ema(values, period):
+    output = [None] * len(values)
+
+    if not values:
+        return output
+
+    alpha = 2.0 / (period + 1)
+    value = values[0]
+    output[0] = value
+
+    for i in range(1, len(values)):
+        value = alpha * values[i] + (1 - alpha) * value
+        output[i] = value
+
+    return output
+
+
+def _st_vwap(candles):
+    output = [None] * len(candles)
+    current_day = None
+    total_pv = 0.0
+    total_volume = 0.0
+
+    for i, c in enumerate(candles):
+        t = _dt(c.get("time"))
+        if t is None:
+            continue
+
+        if current_day != t.date():
+            current_day = t.date()
+            total_pv = 0.0
+            total_volume = 0.0
+
+        volume = _num(c.get("volume"), 0.0) or 0.0
+        typical = (
+            _num(c.get("high"))
+            + _num(c.get("low"))
+            + _num(c.get("close"))
+        ) / 3
+
+        total_pv += typical * volume
+        total_volume += volume
+
+        if total_volume > 0:
+            output[i] = total_pv / total_volume
+
+    return output
+
+
+def _st_previous_trend(candles, directions, stamp, minutes):
+    found = None
+
+    for i, c in enumerate(candles):
+        t = _dt(c.get("time"))
+        if t is None:
+            continue
+
+        if t + timedelta(minutes=minutes) <= stamp:
+            found = directions[i]
+        else:
+            break
+
+    return found
+
+
+@router.get("/api/tools/backtest-supertrend")
+def backtest_supertrend_api(
+    symbol: str = Query("NIFTY"),
+    days: int = Query(90, ge=30, le=90),
+    adx_min: float = Query(20, ge=10, le=40),
+    target_rr: float = Query(1.5, ge=1, le=3),
+    cost_points: float = Query(1, ge=0, le=100),
+):
+    symbol = symbol.upper().strip()
+
+    if symbol not in VALID_SYMBOLS:
+        raise HTTPException(400, "symbol NIFTY या SENSEX होना चाहिए")
+
+    try:
+        historical = get_historical_candles(symbol, "15m")
+
+        raw = (
+            historical.get("candles") or []
+            if isinstance(historical, dict)
+            else historical
+        )
+
+        if not isinstance(raw, list):
+            raise HTTPException(502, "Historical candles format invalid")
+
+        now = datetime.now(IST)
+        cutoff = now - timedelta(days=days)
+        candles = []
+
+        for c in raw:
+            if not isinstance(c, dict):
+                continue
+
+            t = _dt(c.get("time"))
+            if t is None or t < cutoff or t > now:
+                continue
+
+            end = min(
+                t + timedelta(minutes=15),
+                t.replace(hour=15, minute=30, second=0, microsecond=0),
+            )
+
+            if end <= now:
+                candles.append(c)
+
+        candles.sort(key=lambda x: _dt(x.get("time")))
+
+        if len(candles) < 150:
+            raise HTTPException(
+                502,
+                "15m historical candles kam hain: " + str(len(candles)),
+            )
+
+        hourly = _st_aggregate_15m(candles, "1h")
+        daily = _st_aggregate_15m(candles, "1d")
+
+        st15, atr15 = _st_supertrend(candles)
+        st1h, _ = _st_supertrend(hourly)
+        std, _ = _st_supertrend(daily)
+
+        adx = _st_adx(candles)
+        close = [_num(c.get("close")) for c in candles]
+        high = [_num(c.get("high")) for c in candles]
+        low = [_num(c.get("low")) for c in candles]
+        volume = [_num(c.get("volume"), 0.0) or 0.0 for c in candles]
+
+        ema20 = _st_ema(close, 20)
+        vwap = _st_vwap(candles)
+
+        avgvol = [None] * len(candles)
+        for i in range(19, len(candles)):
+            avgvol[i] = sum(volume[i - 19:i + 1]) / 20
+
+        trades = []
+        equity = 0.0
+        peak = 0.0
+        maxdd = 0.0
+        i = 80
+
+        while i < len(candles) - 2:
+            stamp = _dt(candles[i].get("time")) + timedelta(minutes=15)
+
+            hdir = _st_previous_trend(hourly, st1h, stamp, 60)
+            ddir = _st_previous_trend(daily, std, stamp, 375)
+
+            needed = (
+                st15[i], atr15[i], adx[i], hdir, ddir,
+                vwap[i], ema20[i], avgvol[i],
+            )
+
+            if any(x is None for x in needed):
+                i += 1
+                continue
+
+            if avgvol[i] <= 0 or volume[i] <= 0:
+                i += 1
+                continue
+
+            side = None
+
+            # CALL: all trends bullish, VWAP above, pullback
+            # near EMA20 and bullish breakout with volume.
+            if (
+                st15[i] == 1 and hdir == 1 and ddir == 1
+                and adx[i] >= adx_min
+                and close[i] > vwap[i]
+                and low[i - 1] <= ema20[i - 1]
+                and close[i] > high[i - 1]
+                and volume[i] > avgvol[i]
+            ):
+                side = "CALL"
+
+            # PUT: all trends bearish, VWAP below, pullback
+            # near EMA20 and bearish breakdown with volume.
+            elif (
+                st15[i] == -1 and hdir == -1 and ddir == -1
+                and adx[i] >= adx_min
+                and close[i] < vwap[i]
+                and high[i - 1] >= ema20[i - 1]
+                and close[i] < low[i - 1]
+                and volume[i] > avgvol[i]
+            ):
+                side = "PUT"
+
+            if side is None:
+                i += 1
+                continue
+
+            entry_i = i + 1
+            entry = _num(candles[entry_i].get("open"))
+            risk = 1.5 * atr15[i]
+
+            if entry is None or risk <= 0:
+                i += 1
+                continue
+
+            stop = entry - risk if side == "CALL" else entry + risk
+            target = (
+                entry + target_rr * risk
+                if side == "CALL"
+                else entry - target_rr * risk
+            )
+
+            exit_i = len(candles) - 1
+            exit_price = close[-1]
+            reason = "DATA_END"
+
+            for j in range(entry_i, len(candles)):
+                op = _num(candles[j].get("open"), close[j])
+
+                hit_sl = (
+                    low[j] <= stop if side == "CALL"
+                    else high[j] >= stop
+                )
+                hit_tp = (
+                    high[j] >= target if side == "CALL"
+                    else low[j] <= target
+                )
+
+                # Conservative: stop first if both levels touched.
+                if hit_sl:
+                    exit_i = j
+                    exit_price = (
+                        min(op, stop) if side == "CALL"
+                        else max(op, stop)
+                    )
+                    reason = "STOP_LOSS"
+                    break
+
+                if hit_tp:
+                    exit_i = j
+                    exit_price = target
+                    reason = "TARGET"
+                    break
+
+                if j > entry_i and st15[j] != st15[i]:
+                    exit_i = j
+                    exit_price = close[j]
+                    reason = "SUPERTREND_REVERSAL"
+                    break
+
+            gross = (
+                exit_price - entry if side == "CALL"
+                else entry - exit_price
+            )
+            net = gross - cost_points
+            equity += net
+            peak = max(peak, equity)
+            maxdd = max(maxdd, peak - equity)
+
+            trades.append({
+                "side": side,
+                "entry_time": _dt(candles[entry_i].get("time")).isoformat(),
+                "exit_time": _dt(candles[exit_i].get("time")).isoformat(),
+                "entry": round(entry, 2),
+                "exit": round(exit_price, 2),
+                "gross_points": round(gross, 2),
+                "estimated_cost_points": cost_points,
+                "net_points": round(net, 2),
+                "stop_loss": round(stop, 2),
+                "target": round(target, 2),
+                "exit_reason": reason,
+            })
+
+            i = max(exit_i + 1, i + 1)
+
+        wins = [t for t in trades if t["net_points"] > 0]
+        losses = [t for t in trades if t["net_points"] < 0]
+
+        gp = sum(t["net_points"] for t in wins)
+        gl = abs(sum(t["net_points"] for t in losses))
+
+        return {
+            "status": "SUCCESS",
+            "symbol": symbol,
+            "strategy": "MTF Supertrend + VWAP + ADX + EMA20 Pullback + Volume",
+            "lookback_days": days,
+            "candles_15m": len(candles),
+            "candles_1h": len(hourly),
+            "candles_daily": len(daily),
+            "total_trades": len(trades),
+            "winning_trades": len(wins),
+            "losing_trades": len(losses),
+            "win_rate_pct": round(100 * len(wins) / len(trades), 2) if trades else 0,
+            "gross_profit_points": round(gp, 2),
+            "gross_loss_points": round(gl, 2),
+            "net_points": round(equity, 2),
+            "profit_factor": round(gp / gl, 2) if gl else None,
+            "max_drawdown_points": round(maxdd, 2),
+            "estimated_cost_points_per_trade": cost_points,
+            "adx_min": adx_min,
+            "target_risk_reward": target_rr,
+            "recent_trades": trades[-20:][::-1],
+            "data_label": "HISTORICAL BACKTEST - NOT LIVE",
+            "pnl_unit": "INDEX POINTS ONLY; not option premium or rupee P&L",
+            "trading_signal_allowed": False,
+            "note": (
+                "Experimental strategy. VWAP uses index candle volume; "
+                "cost_points is an estimate, not actual brokerage. "
+                "Historical results do not predict future performance."
+            ),
+            "updated_at": datetime.now(IST).isoformat(),
+        }
+
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(
+            502,
+            "Supertrend backtest failed: " + str(exc),
+        )
