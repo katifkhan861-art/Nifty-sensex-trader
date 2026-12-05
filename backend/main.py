@@ -56,7 +56,7 @@ MOOD_HISTORY = {}
 ALERT_STATE = {}
 
 app = FastAPI(title=APP_TITLE)
-app.include_router(trading_tools_router)
+app.include_router(algo_strategy_router)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
