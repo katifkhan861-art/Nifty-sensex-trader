@@ -41,16 +41,20 @@ def _dt(value):
     return result.astimezone(IST)
 
 def _ema(values, period):
-out = [None] * len(values)
-if not values:
-return out
-alpha = 2.0 / (period + 1.0)
-value = values[0]
-out[0] = value
-for i in range(1, len(values)):
-value = alpha * values[i] + (1.0 - alpha) * value
-out[i] = value
-return out
+    out = [None] * len(values)
+
+    if not values:
+        return out
+
+    alpha = 2.0 / (period + 1.0)
+    value = values[0]
+    out[0] = value
+
+    for i in range(1, len(values)):
+        value = alpha * values[i] + (1.0 - alpha) * value
+        out[i] = value
+
+    return out
 
 def _indicators(candles):
 n = len(candles)
