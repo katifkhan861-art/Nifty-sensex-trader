@@ -57,7 +57,7 @@ def _ema(values, period):
     return out
 
 def _indicators(candles):
-n = len(candles)
+    n = len(candles)
 close = [_num(c.get("close")) for c in candles]
 high = [_num(c.get("high")) for c in candles]
 low = [_num(c.get("low")) for c in candles]
