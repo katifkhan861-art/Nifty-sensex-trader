@@ -242,17 +242,33 @@ def backtest_api(
         raise HTTPException(400, "timeframe 15m, 1h या 1d होना चाहिए")
 
     try:
-        raw = get_historical_candles(symbol, timeframe)
-        cutoff = datetime.now(IST) - timedelta(days=days)
+        historical = get_historical_candles(symbol, timeframe)
+
+if isinstance(historical, dict):
+    raw = historical.get("candles") or []
+    if not raw and historical.get("status") != "SUCCESS":
+        detail = historical.get("message") or "No historical candles"
+        raise HTTPException(502, "Historical data unavailable: " + str(detail))
+elif isinstance(historical, list):
+    raw = historical
+else:
+    raise HTTPException(502, "Historical data returned an unsupported format")
+
+if not isinstance(raw, list):
+    raise HTTPException(502, "Historical candles are not a list")
+
+cutoff = datetime.now(IST) - timedelta(days=days)
         now = datetime.now(IST)
         rows = []
         durations = {
             "15m": timedelta(minutes=15),
             "1h": timedelta(hours=1),
         }
-
-        for candle in raw or []:
-            stamp = _dt(candle.get("time"))
+for candle in raw:
+    if not isinstance(candle, dict):
+        continue
+    stamp = _dt(candle.get("time"))
+        
             if stamp is None or stamp < cutoff or stamp > now:
                 continue
 
