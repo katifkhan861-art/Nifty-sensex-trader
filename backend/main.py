@@ -1,3 +1,4 @@
+from algo_strategy import router as algo_strategy_router
 from trading_tools import router as trading_tools_router
 import copy
 import math
