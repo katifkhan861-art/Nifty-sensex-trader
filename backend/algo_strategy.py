@@ -1,4 +1,5 @@
-def aggregate_hourly(candles):
+from fastapi import APIRouter, HTTPException, Query
+router = APIRouter()def aggregate_hourly(candles):
     """Build only complete 60-minute candles from 15-minute data."""
     grouped = defaultdict(list)
 
