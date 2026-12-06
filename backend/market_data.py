@@ -406,11 +406,15 @@ def _clean_candles(rows):
 
 
 def _get_range_days(timeframe):
+    """
+    Fetch enough historical data for:
+    - 90 calendar days of backtesting
+    - Additional HTF warmup candles
+    """
     if timeframe in ("15m", "1h"):
-        return 90
+        return 180
 
     return 365
-
 
 def _chunk_days(timeframe):
     if timeframe in ("15m", "1h"):
