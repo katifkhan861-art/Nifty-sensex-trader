@@ -1,5 +1,8 @@
+
 from algo_strategy import router as algo_strategy_router
+from algo_strategy_v3 import router as algo_v3_router
 from trading_tools import router as trading_tools_router
+
 import copy
 import math
 import os
@@ -55,14 +58,25 @@ INSTITUTIONAL_CACHE_TTL = 300
 MOOD_HISTORY = {}
 ALERT_STATE = {}
 
+
 app = FastAPI(title=APP_TITLE)
+
+# Existing Algo V2
 app.include_router(algo_strategy_router)
+
+# New Algo V3
+app.include_router(algo_v3_router)
+
+# Trading tools
+app.include_router(trading_tools_router)
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
     allow_methods=["GET"],
     allow_headers=["*"],
 )
+
 
 FRONTEND_FILE = Path(__file__).resolve().parent.parent / "index.html"
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
