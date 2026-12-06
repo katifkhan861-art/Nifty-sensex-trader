@@ -278,18 +278,43 @@ def _build_context(candles, futures):
 BASE_INDICATORS = {"ema_period": 20, "atr_period": 14, "supertrend_period": 10, "supertrend_multiplier": 3.0}
 
 
+
 def _trend_at(bars, inds, when):
-    eligible = [i for i, b in enumerate(bars) if b["end"] <= when]
+    """
+    HTF trend from completed candle using EMA + Supertrend.
+    ADX is not mandatory for HTF trend readiness.
+    """
+    eligible = [
+        i for i, bar in enumerate(bars)
+        if bar["end"] <= when
+    ]
+
     if not eligible:
         return None
+
     i = eligible[-1]
-    if inds["ema"][i] is None or inds["adx"][i] is None or inds["st_dir"][i] == 0:
+
+    ema_values = inds.get("ema", [])
+    st_directions = inds.get("st_dir", [])
+
+    if i >= len(ema_values) or i >= len(st_directions):
         return None
-    if bars[i]["close"] > inds["ema"][i] and inds["st_dir"][i] == 1:
+
+    ema = ema_values[i]
+    st_dir = st_directions[i]
+    close = bars[i]["close"]
+
+    if ema is None or st_dir not in (1, -1):
+        return None
+
+    if close > ema and st_dir == 1:
         return "CALL"
-    if bars[i]["close"] < inds["ema"][i] and inds["st_dir"][i] == -1:
+
+    if close < ema and st_dir == -1:
         return "PUT"
+
     return "NEUTRAL"
+
 
 
 def _make_signal(candles, ctx, ind, i, cfg):
