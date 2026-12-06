@@ -521,7 +521,6 @@ def _build_signal(index_candles, futures, cfg, h1, daily):
         "risk_reward": round(cfg["target_atr"] / cfg["sl_atr"], 2),
     }
 
-
 def _prepare(symbol, lookback_days):
     cfg = dict(CONFIG[symbol])
     index = _fetch(symbol, "15m", False)
