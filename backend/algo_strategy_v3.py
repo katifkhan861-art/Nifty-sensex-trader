@@ -124,6 +124,7 @@ def _clean_candles(raw):
     return list(unique.values())
 
 
+
 def _fetch(symbol, timeframe="15m", futures=False):
     try:
         if futures:
@@ -134,9 +135,36 @@ def _fetch(symbol, timeframe="15m", futures=False):
             raw = get_historical_candles(
                 symbol, timeframe=timeframe
             )
+
+        # API response may be a list or a dictionary.
+        # Extract the actual candle list from common response formats.
+        for _ in range(4):
+            if isinstance(raw, (list, tuple)):
+                return _clean_candles(raw)
+
+            if not isinstance(raw, dict):
+                return []
+
+            if raw.get("status") in (
+                "ERROR", "FAILED", "FAILURE"
+            ):
+                return []
+
+            if "candles" in raw:
+                raw = raw["candles"]
+            elif "data" in raw:
+                raw = raw["data"]
+            elif "results" in raw:
+                raw = raw["results"]
+            else:
+                return []
+
         return _clean_candles(raw)
-    except Exception:
+
+    except Exception as exc:
+        print(f"ALGO V3 FETCH ERROR [{symbol} {timeframe}]: {exc}")
         return []
+
 
 
 def _ema(values, period):
