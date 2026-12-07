@@ -101,45 +101,105 @@ def safe_number(value):
         return None
 
 
+
 def parse_datetime(value):
     if value is None or value == "":
         return None
+
     try:
         if isinstance(value, (int, float)):
             stamp = float(value)
+
             if not math.isfinite(stamp):
                 return None
+
             if stamp > 100_000_000_000:
                 stamp /= 1000
-            return datetime.fromtimestamp(stamp, tz=IST)
 
-        parsed = datetime.fromisoformat(
-            str(value).strip().replace("Z", "+00:00")
-        )
+            return datetime.fromtimestamp(
+                stamp,
+                tz=IST,
+            )
+
+        text = str(value).strip()
+
+        if not text:
+            return None
+
+        parsed = None
+
+        try:
+            parsed = datetime.fromisoformat(
+                text.replace("Z", "+00:00")
+            )
+        except (ValueError, TypeError):
+            pass
+
+        if parsed is None:
+            formats = (
+                "%d-%b-%Y %H:%M:%S",
+                "%d-%b-%Y %H:%M",
+                "%Y-%m-%d %H:%M:%S",
+                "%Y-%m-%d %H:%M",
+            )
+
+            for fmt in formats:
+                try:
+                    parsed = datetime.strptime(
+                        text,
+                        fmt,
+                    )
+                    break
+                except ValueError:
+                    continue
+
+        if parsed is None:
+            return None
+
         if parsed.tzinfo is None:
             parsed = parsed.replace(tzinfo=IST)
+
         return parsed.astimezone(IST)
-    except (ValueError, TypeError, OverflowError, OSError):
+
+    except (
+        ValueError,
+        TypeError,
+        OverflowError,
+        OSError,
+    ):
         return None
 
 
 def extract_quote_timestamp(data):
     if not isinstance(data, dict):
         return None
+
     fields = (
-        "exchange_timestamp", "exchangeTimestamp", "exch_feed_time",
-        "exch_trade_time", "last_traded_timestamp", "lastTradeTime",
-        "timestamp", "trade_timestamp", "feed_time",
+        "exchFeedTime",
+        "exch_feed_time",
+        "exchange_timestamp",
+        "exchangeTimestamp",
+        "exchTradeTime",
+        "exch_trade_time",
+        "last_traded_timestamp",
+        "lastTradeTime",
+        "timestamp",
+        "trade_timestamp",
+        "feed_time",
     )
+
     for field in fields:
         parsed = parse_datetime(data.get(field))
+
         if parsed is not None:
             return parsed
+
     nested = data.get("data")
+
     if isinstance(nested, dict):
         return extract_quote_timestamp(nested)
-    return None
 
+    return None
 
 def get_quote_freshness(data, current_time=None):
     current_time = current_time or now_ist()
