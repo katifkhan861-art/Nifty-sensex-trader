@@ -307,17 +307,38 @@ def _normalize_timestamp(value):
 
     if isinstance(value, datetime):
         dt = value
+
     else:
         text = str(value).strip()
 
         if not text:
             return None
 
+        dt = None
+
         try:
             dt = datetime.fromisoformat(
                 text.replace("Z", "+00:00")
             )
-        except Exception:
+        except ValueError:
+            pass
+
+        if dt is None:
+            formats = (
+                "%d-%b-%Y %H:%M:%S",
+                "%d-%b-%Y %H:%M",
+                "%Y-%m-%d %H:%M:%S",
+                "%Y-%m-%d %H:%M",
+            )
+
+            for fmt in formats:
+                try:
+                    dt = datetime.strptime(text, fmt)
+                    break
+                except ValueError:
+                    continue
+
+        if dt is None:
             return None
 
     if dt.tzinfo is None:
