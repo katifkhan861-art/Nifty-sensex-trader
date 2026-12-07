@@ -521,17 +521,30 @@ def _build_signal(index_candles, futures, cfg, h1, daily):
         "risk_reward": round(cfg["target_atr"] / cfg["sl_atr"], 2),
     }
 
+
 def _prepare(symbol, lookback_days):
     cfg = dict(CONFIG[symbol])
+
     index = _fetch(symbol, "15m", False)
     futures = _fetch(symbol, "15m", True)
 
-    cutoff = datetime.now(IST) - timedelta(days=lookback_days + 15)
-    index = [c for c in index if c["time"] >= cutoff]
-    futures = [c for c in futures if c["time"] >= cutoff]
-
-    # Exclude the currently forming 15m candle.
     now = datetime.now(IST)
+
+    # Extra 75 days are only for indicator and HTF warmup.
+    evaluation_start = now - timedelta(days=lookback_days)
+    warmup_start = evaluation_start - timedelta(days=75)
+
+    # Keep warmup candles plus requested evaluation period.
+    index = [
+        c for c in index
+        if warmup_start <= c["time"]
+    ]
+    futures = [
+        c for c in futures
+        if warmup_start <= c["time"]
+    ]
+
+    # Exclude currently forming 15-minute candles.
     index = [
         c for c in index
         if c["time"] + timedelta(minutes=15) <= now
@@ -541,10 +554,18 @@ def _prepare(symbol, lookback_days):
         if c["time"] + timedelta(minutes=15) <= now
     ]
 
+    # Build higher timeframes using completed 15m candles.
     hourly = _aggregate(index, 4)
     daily = _aggregate(index, 25)
 
-    return cfg, index, futures, hourly, daily
+    return (
+        cfg,
+        index,
+        futures,
+        hourly,
+        daily,
+        evaluation_start,
+    )
 
 
 def _latest_htf_trend(htf, signal_time, cfg):
