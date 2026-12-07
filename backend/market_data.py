@@ -546,37 +546,59 @@ def get_market_quote(symbol):
 
         try:
             response = _api_request(
-                "ltpData",
-                config["exchange"],
-                config["tradingsymbol"],
-                config["token"],
+                "getMarketData",
+                "FULL",
+                {
+                    config["exchange"]: [
+                        str(config["token"])
+                    ]
+                },
             )
 
             if not isinstance(response, dict):
                 raise RuntimeError(
-                    "Invalid Angel One LTP response"
+                    "Invalid Angel One FULL market-data response"
                 )
 
             if response.get("status") is not True:
                 raise RuntimeError(
-                    "Angel One LTP rejected request: "
+                    "Angel One FULL quote rejected: "
                     + str(response.get("message", "Unknown error"))
                     + " | "
                     + str(response.get("errorcode", ""))
                 )
 
-            data = response.get("data") or {}
+            response_data = response.get("data") or {}
 
-            if not isinstance(data, dict):
+            if not isinstance(response_data, dict):
                 raise RuntimeError(
-                    "Angel One LTP data missing"
+                    "Angel One market data missing"
                 )
 
-            price = data.get("ltp")
+            fetched = response_data.get("fetched") or []
+
+            if not fetched:
+                unfetched = response_data.get("unfetched") or []
+                raise RuntimeError(
+                    "Angel One returned no fetched quote. "
+                    + str(unfetched)[:300]
+                )
+
+            quote = fetched[0]
+
+            if not isinstance(quote, dict):
+                raise RuntimeError(
+                    "Invalid fetched quote format"
+                )
+
+            price = (
+                quote.get("ltp")
+                or quote.get("LTP")
+            )
 
             if price is None:
                 raise RuntimeError(
-                    "LTP price missing in response"
+                    "LTP missing in FULL market-data response"
                 )
 
             price = float(price)
@@ -585,22 +607,38 @@ def get_market_quote(symbol):
                 raise RuntimeError("Invalid LTP price")
 
             timestamp = (
-                data.get("exchange_timestamp")
-                or data.get("exchangeTimestamp")
-                or data.get("timestamp")
+                quote.get("exchFeedTime")
+                or quote.get("exch_feed_time")
+                or quote.get("exchange_timestamp")
+                or quote.get("exchangeTimestamp")
+                or quote.get("exchTradeTime")
+                or quote.get("exch_trade_time")
+                or quote.get("timestamp")
+            )
+
+            normalized_timestamp = _normalize_timestamp(
+                timestamp
             )
 
             result = {
                 "status": "QUOTE_RECEIVED",
                 "symbol": symbol,
                 "price": price,
-                "timestamp": _normalize_timestamp(timestamp),
+                "timestamp": normalized_timestamp,
                 "exchange": config["exchange"],
                 "live": False,
-                "message": "LTP API quote received; verify timestamp",
+                "message": (
+                    "FULL market quote received; "
+                    "freshness must be verified"
+                ),
             }
 
-            _cache_set(_quote_cache, symbol, result)
+            _cache_set(
+                _quote_cache,
+                symbol,
+                result,
+            )
+
             return result
 
         except Exception as error:
@@ -609,6 +647,7 @@ def get_market_quote(symbol):
                 "symbol": symbol,
                 "price": None,
                 "timestamp": None,
+                "exchange": config["exchange"],
                 "live": False,
                 "message": str(error)[:500],
             }
